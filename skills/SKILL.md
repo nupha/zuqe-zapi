@@ -39,7 +39,7 @@ crate-type = ["cdylib"]        # required
 
 [dependencies]
 zuqe_zapi = "0.5.0"            # the version whose ABI/API the host accepts
-zuqe_zapi_macros = "0.4.0"     # keep in step with `zuqe_zapi`
+zuqe_zapi_macros = "0.5.0"     # keep in step with `zuqe_zapi`
 ```
 
 ### Layout
@@ -406,8 +406,9 @@ Nothing allocates until the first `with`, so declaring several slots is free.
 
 ### 4.1 A class with state
 
-The payload struct holds native state. Reach it through a helper so a foreign
-`this` becomes a `TypeError` instead of a crash.
+The payload struct holds native state. Access it through `with_payload` /
+`with_payload_mut`, which take a closure and keep the borrow scoped to that
+closure so a foreign `this` becomes a `TypeError` instead of a crash.
 
 ```rust
 pub(crate) struct DbPayload {
@@ -419,10 +420,6 @@ pub(crate) struct DbPayload {
 // can hold a JS value; unsure? leave it off (chapter 8).
 #[zq_class(name = "Database", payload = DbPayload, payload_no_gc)]
 pub struct JsDatabase;
-
-fn payload<'a>(ctx: ZqCtx<'a>, this: ZqValue<'a>) -> Result<&'a DbPayload, ZqError> {
-    JsDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))
-}
 
 #[zq_class_impl]
 impl JsDatabase {
@@ -439,34 +436,55 @@ impl JsDatabase {
 
     #[zq_method]
     fn close<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let p = payload(ctx, cc.this())?;
-        p.worker.shutdown();
+        JsDatabase::with_payload(cc.this(), |p| p.worker.shutdown())
+            .ok_or_else(|| ctx.throw_type("not a Database"))?;
         Ok(ZqValue::undefined())
     }
 }
 ```
 
-`JsDatabase::payload` returns `None` for anything that is not an instance, which
-is why the helper is worth having once per class.
+`JsDatabase::with_payload` / `with_payload_mut` return `None` for anything that
+is not an instance.
 
-**Never hold `payload` / `payload_mut` across a JS call.** The borrow covers the
-whole `'a` of the context, and anything JS-facing can re-enter your class or
-start a collection whose trace callback reads the same payload through a shared
-reference. Copy out, drop the borrow, then call:
+**Only touch Rust data inside the closure.** Do not call JS, allocate JS values,
+or `take_payload` while the payload is borrowed. Copy data out (or return it
+from the closure), then perform JS-facing work outside:
 
 ```rust
-// right: copy out, drop the borrow, then call JS
-let path = payload(ctx, cc.this())?.path.clone();
+// right: copy out inside the closure, then call JS outside
+let path = JsDatabase::with_payload(cc.this(), |p| p.path.clone())
+    .ok_or_else(|| ctx.throw_type("not a Database"))?;
 let v = ctx.call_function(cb, ZqValue::undefined(), &[])?;
-if let Some(p) = JsDatabase::payload_mut(ctx, cc.this()) {
+JsDatabase::with_payload_mut(cc.this(), |p| {
     p.last_seen = Some(v.raw());      // `last_seen` = whatever your payload has
-}
-
-// wrong: `p` is still live while JS runs
-let p = JsDatabase::payload_mut(ctx, cc.this()).unwrap();
-let v = ctx.call_function(cb, ZqValue::undefined(), &[])?;
-p.last_seen = Some(v.raw());          // aliasing UB if a collection traced meanwhile
+})
+.ok_or_else(|| ctx.throw_type("not a Database"))?;
 ```
+
+The borrow guard makes re-entry/allocation/`take_payload` during a borrow fail
+loudly in debug builds (and trace callbacks assert they do not observe a
+borrowed payload). `payload` / `payload_mut` remain available but are
+deprecated; prefer `with_payload` / `with_payload_mut`.
+
+#### 历史备忘：`payload` / `payload_mut`（已弃用，`unsafe`）
+
+> 仅为兼容旧代码保留，今后可能删除。**不要再使用。**
+
+旧接口形如 `unsafe fn payload/payload_mut(ctx, val) -> Option<&T / &mut T>`，
+把 **GC 节点持有的 payload 存储** 伪装成可长期持有的 Rust 引用。其安全性无法
+由签名保证，典型 GC/别名坑包括：
+
+- **借用逃逸/跨 JS 调用重入**：持有返回引用期间调用 JS（如 `call_function`）
+  可能重入同类方法并再次获取可变访问，形成多个 `&mut` 别名（UB）。
+- **重复可变借用**：多次获取 `payload_mut` 返回的引用可并存，违反独占性。
+- **与 `take_payload` 并存导致 UAF**：在引用仍存活时 `take_payload` 会分离并
+  释放 payload，原引用悬垂（use-after-free，UB）。
+- **与 GC trace 并存导致别名**：在持有 `&mut` 期间触发分配/GC，trace 回调会以
+  共享方式读取同一 payload，与可变引用别名（UB）。
+
+因此旧接口现已标记为 `deprecated` 且改为 `unsafe`：即便调用者提供了“正确的实例”，
+也无法仅凭签名防止上述生命周期/重入/GC 交错问题。新代码一律使用
+`with_payload` / `with_payload_mut`（闭包作用域 + 借用守卫）。
 
 Any method may return a Promise - a method is not "sync" or "async", it just
 returns whatever the body returns (see 4.3).
@@ -478,7 +496,7 @@ returns whatever the body returns (see 4.3).
   `JsDatabase::take_payload(ctx, cc.this())` hands you the boxed `DbPayload` and
   detaches it: the instance keeps no payload afterwards (its finalizer and GC
   trace see null), so dropping the `Box` frees the worker now instead of at GC.
-  After a `take_payload`, later methods see `payload(...) == None` - a
+  After a `take_payload`, later methods see `with_payload(...) == None` - an
   "already closed" `TypeError` comes free.
 
 #### Inheritance
@@ -552,8 +570,8 @@ on the JS thread and builds the value.
 ```rust
 #[zq_method]
 fn readFile<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-    let p = payload(ctx, cc.this())?;
-    let path = p.path.clone();                    // own the data; JS values cannot cross
+    let path = JsDatabase::with_payload(cc.this(), |p| p.path.clone())
+        .ok_or_else(|| ctx.throw_type("not a Database"))?; // own the data; JS values cannot cross
     ctx.promise_threaded(
         move || std::fs::read(&path).map_err(|e| e.to_string()),
         |ctx, res| match res {
@@ -786,12 +804,15 @@ empty argument list means the getter ran:
 fn last_seen<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
     if !cc.is_empty() {                       // setter
         let v = cc.arg(0).raw();
-        let p = JsDatabase::payload_mut(ctx, cc.this())
-            .ok_or_else(|| ctx.throw_type("not a Database"))?;
-        p.last_seen = Some(v);
+        JsDatabase::with_payload_mut(cc.this(), |p| {
+            p.last_seen = Some(v);
+        })
+        .ok_or_else(|| ctx.throw_type("not a Database"))?;
         return Ok(ZqValue::undefined());
     }
-    match payload(ctx, cc.this())?.last_seen { // getter
+    let last_seen = JsDatabase::with_payload(cc.this(), |p| p.last_seen)
+        .ok_or_else(|| ctx.throw_type("not a Database"))?;
+    match last_seen { // getter
         Some(raw) => Ok(ZqValue::from(raw)),
         None => Ok(ZqValue::undefined()),
     }
@@ -1312,7 +1333,7 @@ confirm it does something:
 | `arg_f64` treated as a type check                                     | `"5"` silently becomes `5`                                 | coercions are not checks - test `kind()` first (chapter 5)             |
 | release build                                                         | memory bugs become silent corruption                       | debug everywhere                                                       |
 | `panic!` / `unwrap()` / an index in a body, `finalize`, or `trace`    | process aborts (`panic in a function that cannot unwind`)  | return `Err(ctx.throw_*)`; never unwrap script-controlled data         |
-| holding `payload_mut` across a JS call                                | aliasing UB when a collection traces the payload           | copy out, drop the borrow, then call                                   |
+| calling JS / allocating / `take_payload` inside `with_payload*`        | re-entry, GC trace while borrowed, or use-after-take       | copy out/return from closure, then do JS-facing work outside           |
 | `trace` doing more than marking                                       | heap use during collection                                 | only `gcx.mark(...)`                                                   |
 | a getter and a setter as two methods                                  | compile error: the JS name is published twice              | one body with `get, set`, branch on `cc.is_empty()`                    |
 | `instanceof` against a `new_function` value                           | `TypeError: operand 'prototype' property is not an object` | expose a class, not a bare function                                    |
@@ -1458,7 +1479,7 @@ around an `await` behave as they do for any other Promise.
 | need                                                                                                                                                                                                                                       | call                                                                                                                                               |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | proc macros                                                                                                                                                                                                                                | `#[zq_module]`, `#[zq_function]`, `#[zq_export]`, `#[zq_class]`, `#[zq_class_impl]`, `#[zq_method]`, `#[zq_static_method]`, `#[derive(ZqGcTrace)]` |
-| generated per class                                                                                                                                                                                                                        | `Cls::{class_def, register, register_id, new_instance, payload, payload_mut, take_payload}`, plus `item`, `items`                                  |
+| generated per class                                                                                                                                                                                                                        | `Cls::{class_def, register, register_id, new_instance, with_payload, with_payload_mut, take_payload}` (`payload`/`payload_mut` deprecated), plus `item`, `items`                                  |
 | generated per `#[zq_function]`                                                                                                                                                                                                             | `f::{trampoline, call, item, items}`                                                                                                               |
 | generated per `#[zq_export]`                                                                                                                                                                                                               | `f::{item, items}` (no trampoline/call - a value is built once, not called)                                                                        |
 | a prototype whose members come from a table                                                                                                                                                                                                | `#[zq_class(prototype_members = ..)]` (compile time), or `class_install_prototype_members` (runtime)                                               |
@@ -1521,7 +1542,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 zuqe_zapi = "0.5.0"
-zuqe_zapi_macros = "0.4.0"
+zuqe_zapi_macros = "0.5.0"
 ```
 
 **src/lib.rs**
@@ -1579,11 +1600,12 @@ struct HandlePayload {
 #[zq_class(name = "Handle", payload = HandlePayload)]
 struct Handle;
 
-fn payload<'a>(
+fn with_handle_payload<'a, R>(
     ctx: ZqCtx<'a>,
     this: ZqValue<'a>,
-) -> Result<&'a HandlePayload, ZqError> {
-    Handle::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Handle"))
+    f: impl for<'x> FnOnce(&'x HandlePayload) -> R,
+) -> Result<R, ZqError> {
+    Handle::with_payload(this, f).ok_or_else(|| ctx.throw_type("not a Handle"))
 }
 
 #[zq_class_impl]
@@ -1622,8 +1644,8 @@ impl Handle {
     #[zq_method(name = "read", magic = 0)]
     #[zq_method(name = "readText", magic = 1)]
     fn read<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let p = payload(ctx, cc.this())?;
-        let path = p.path.clone(); // own the data: JS values must not cross threads
+        let path = Handle::with_payload(cc.this(), |p| p.path.clone())
+            .ok_or_else(|| ctx.throw_type("not a Handle"))?; // own the data: JS values must not cross threads
         let as_text = cc.magic() == 1;
         ctx.promise_threaded(
             move || std::fs::read(&path).map_err(|e| e.to_string()),
@@ -1644,13 +1666,15 @@ impl Handle {
     fn tag<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
         if !cc.is_empty() {
             let value = cc.arg(0).raw();
-            // Never hold `payload_mut` across a JS call; take it, write, drop it.
-            let p = Handle::payload_mut(ctx, cc.this())
-                .ok_or_else(|| ctx.throw_type("not a Handle"))?;
-            p.tag = Some(value);
+            Handle::with_payload_mut(cc.this(), |p| {
+                p.tag = Some(value);
+            })
+            .ok_or_else(|| ctx.throw_type("not a Handle"))?;
             return Ok(ZqValue::undefined());
         }
-        match payload(ctx, cc.this())?.tag {
+        let tag = Handle::with_payload(cc.this(), |p| p.tag)
+            .ok_or_else(|| ctx.throw_type("not a Handle"))?;
+        match tag {
             Some(raw) => Ok(ZqValue::from(raw)),
             None => Ok(ZqValue::undefined()),
         }

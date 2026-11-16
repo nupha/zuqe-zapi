@@ -4,6 +4,7 @@
 //! Internal types used by `zapi-macros`. Not part of the public API.
 
 use std::{
+    cell::RefCell,
     ffi::{CStr, c_char, c_void},
     sync::atomic::{AtomicPtr, Ordering},
 };
@@ -92,4 +93,66 @@ pub fn module_path() -> Option<&'static str> {
         return None;
     }
     unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+}
+
+// ── payload borrow guard (task 55, A+B) ─────────────────────────────────────
+// Tracks payload pointers currently borrowed by `with_payload*`. Debug-only
+// runtime checks turn aliasing/reentrancy/trace-during-borrow into loud aborts.
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static BORROWED_PAYLOADS: RefCell<Vec<*mut c_void>> = const { RefCell::new(Vec::new()) };
+}
+
+/// **Internal**: mark `ptr` as borrowed by a `with_payload*` scope.
+#[cfg(debug_assertions)]
+#[inline]
+pub fn borrow_enter(ptr: *mut c_void) {
+    debug_assert!(!ptr.is_null(), "borrow_enter: null payload pointer");
+    BORROWED_PAYLOADS.with(|t| t.borrow_mut().push(ptr));
+}
+
+/// **Internal**: unmark the most recent borrow of `ptr`.
+#[cfg(debug_assertions)]
+#[inline]
+pub fn borrow_leave(ptr: *mut c_void) {
+    BORROWED_PAYLOADS.with(|t| {
+        let mut v = t.borrow_mut();
+        if let Some(pos) = v.iter().rposition(|&p| p == ptr) {
+            v.remove(pos);
+        } else {
+            debug_assert!(false, "borrow_leave: payload pointer not borrowed");
+        }
+    });
+}
+
+/// **Internal**: whether `ptr` is currently borrowed.
+#[cfg(debug_assertions)]
+#[inline]
+pub fn is_borrowed(ptr: *mut c_void) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    BORROWED_PAYLOADS.with(|t| t.borrow().iter().any(|&p| p == ptr))
+}
+
+/// **Internal**: RAII guard for a payload borrow.
+#[cfg(debug_assertions)]
+pub struct BorrowGuard(*mut c_void);
+
+#[cfg(debug_assertions)]
+impl BorrowGuard {
+    #[inline]
+    pub fn new(ptr: *mut c_void) -> Self {
+        borrow_enter(ptr);
+        Self(ptr)
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for BorrowGuard {
+    #[inline]
+    fn drop(&mut self) {
+        borrow_leave(self.0);
+    }
 }
