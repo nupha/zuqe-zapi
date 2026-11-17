@@ -329,9 +329,7 @@ impl ZqMemberDef {
 
 /// Convert a `ZqMemberDef` table into the `ZqFieldDef` array the host installs.
 /// `N` must be `members.len()`.
-pub const fn member_fields<const N: usize>(
-    members: &[ZqMemberDef],
-) -> [crate::ffi::ZqFieldDef; N] {
+pub const fn member_fields<const N: usize>(members: &[ZqMemberDef]) -> [crate::ffi::ZqFieldDef; N] {
     let mut out = [crate::ffi::ZqFieldDef::EMPTY; N];
     let mut i = 0;
     while i < members.len() {
