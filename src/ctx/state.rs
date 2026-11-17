@@ -88,6 +88,7 @@ impl<S: Default + ZqGcTrace + 'static> ZqRuntimeState<S> {
     /// the trace trampoline or this method itself. Breaking that contract panics
     /// with a name rather than hanging; touching *other* slots is fine.
     pub fn with<R>(&self, cx: ZqCtx<'_>, f: impl FnOnce(&mut S) -> R) -> R {
+        let runtime_id = cx.runtime().id();
         let map = *self.map.get_or_init(|| {
             // Leaked on purpose: the thread-local tracer below has to reach this
             // slot's map without owning it, and a module declares a fixed,
@@ -99,31 +100,52 @@ impl<S: Default + ZqGcTrace + 'static> ZqRuntimeState<S> {
             // cannot miss it.
             TRACERS.with(|t| {
                 t.borrow_mut().push(Box::new(move |gcx: &mut ZqGcTraceCtx| {
-                    for state in trace_map.lock().unwrap().values() {
-                        state.trace(gcx);
+                    // `with` runs `f` while this slot is locked. If `f` triggers
+                    // an allocation that leads to a GC, tracing re-enters here
+                    // on the same thread, where `lock` would deadlock forever.
+                    // Skipping the slot is the only safe move — `f` is
+                    // mid-mutation, so the value it is about to store cannot be
+                    // missed — and the diagnostic names the offending `f`.
+                    match trace_map.try_lock() {
+                        Ok(guard) => {
+                            for state in guard.values() {
+                                state.trace(gcx);
+                            }
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => eprintln!(
+                            "zapi: GC trace skipped a locked ZqRuntimeState slot \
+                             (an allocation or GC ran inside ZqRuntimeState::with)"
+                        ),
+                        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                            for state in poisoned.into_inner().values() {
+                                state.trace(gcx);
+                            }
+                        }
                     }
                 }));
             });
             map
         });
 
-        ensure_traced(cx);
-        // 	ry_lock rather than lock: everything here is single-threaded, so
-        // contention can only mean  re-entered this slot (directly, or via a
-        // GC it triggered). Panic with a name beats hanging with no output.
+        ensure_traced(cx, runtime_id);
+        // `try_lock` rather than `lock`: everything here is single-threaded, so
+        // contention can only mean a re-entry into this slot (directly, or via a
+        // GC it triggered). Panicking with a name beats hanging with no output.
         let mut guard = map.try_lock().unwrap_or_else(|_| {
             panic!("ZqRuntimeState::with: the same state slot is already borrowed")
         });
-        f(guard.entry(cx.runtime().id()).or_default())
+        f(guard.entry(runtime_id).or_default())
     }
 
     /// Whether any runtime still holds state in this slot. An extension can use
     /// the finalize hook's return-free call plus this to detect "the last
     /// runtime is gone" (e.g. to reap processes it spawned).
     pub fn is_empty(&self) -> bool {
-        self.map
-            .get()
-            .is_none_or(|map| map.lock().unwrap().is_empty())
+        self.map.get().is_none_or(|map| {
+            map.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        })
     }
 
     /// Drop this runtime's state. Call from `#[zq_module(finalize = ...)]`.
@@ -133,7 +155,9 @@ impl<S: Default + ZqGcTrace + 'static> ZqRuntimeState<S> {
     pub fn finalize(&self, rt: *mut ZqRuntime) {
         let key = rt as usize;
         if let Some(map) = self.map.get() {
-            map.lock().unwrap().remove(&key);
+            map.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
         }
         let _ = TRACED.try_with(|t| t.borrow_mut().retain(|k| *k != key));
     }
@@ -153,19 +177,22 @@ impl<S: Default + ZqGcTrace + 'static> std::fmt::Debug for ZqRuntimeState<S> {
 
 /// Install `gc_set_trace_func` for this runtime exactly once. A single hook
 /// serves every state slot, since it walks `TRACERS`.
-fn ensure_traced(cx: ZqCtx<'_>) {
-    let key = cx.runtime().id();
-    let already = TRACED.with(|t| {
-        let mut t = t.borrow_mut();
-        if t.contains(&key) {
-            true
-        } else {
-            t.push(key);
-            false
+fn ensure_traced(cx: ZqCtx<'_>, key: usize) {
+    if TRACED.with(|t| t.borrow().contains(&key)) {
+        return;
+    }
+    match cx.gc_set_trace_func(Some(trace_all), std::ptr::null_mut()) {
+        Ok(()) => {
+            // Mark the runtime traced only *after* the hook is installed. A
+            // swallowed failure would leave JS values held in this runtime
+            // untraced — a use-after-free — and the flag would stop the next
+            // `with` from retrying. Refuse to continue instead.
+            TRACED.with(|t| t.borrow_mut().push(key));
         }
-    });
-    if !already {
-        let _ = cx.gc_set_trace_func(Some(trace_all), std::ptr::null_mut());
+        Err(_) => panic!(
+            "zapi: gc_set_trace_func failed for runtime {key:#x}; \
+             refusing to keep state the GC cannot see"
+        ),
     }
 }
 

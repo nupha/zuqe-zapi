@@ -40,6 +40,18 @@ impl<'cx> ZqCallInfo<'cx> {
         unsafe { (*self.raw).magic }
     }
 
+    /// Raw engine call flags (`ZQ_CALL_FLAG_*`).
+    #[inline(always)]
+    pub fn flags(&self) -> i32 {
+        unsafe { (*self.raw).flags }
+    }
+
+    /// Whether this call used `new` (`ZQ_CALL_FLAG_CONSTRUCTOR`).
+    #[inline(always)]
+    pub fn is_constructor(&self) -> bool {
+        self.flags() & crate::ffi::ZQ_CALL_FLAG_CONSTRUCTOR != 0
+    }
+
     #[inline(always)]
     pub fn this(&self) -> ZqValue<'cx> {
         unsafe { ZqValue::from((*self.raw).this) }

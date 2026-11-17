@@ -89,9 +89,13 @@ impl<'a> ZqMember<'a> {
         }
     }
 
-    /// An accessor. Either half may be absent; both absent installs nothing
-    /// useful, so pass at least one.
+    /// An accessor. Either half may be absent; both absent installs an empty
+    /// accessor, which is never what you want, so that is a debug assertion.
     pub fn accessor(name: &'a str, get: Option<ZqBodyFn>, set: Option<ZqBodyFn>) -> Self {
+        debug_assert!(
+            get.is_some() || set.is_some(),
+            "ZqMember::accessor: pass at least one of get/set"
+        );
         Self {
             name,
             arity: 0,
@@ -325,7 +329,9 @@ impl ZqMemberDef {
 
 /// Convert a `ZqMemberDef` table into the `ZqFieldDef` array the host installs.
 /// `N` must be `members.len()`.
-pub const fn member_fields<const N: usize>(members: &[ZqMemberDef]) -> [crate::ffi::ZqFieldDef; N] {
+pub const fn member_fields<const N: usize>(
+    members: &[ZqMemberDef],
+) -> [crate::ffi::ZqFieldDef; N] {
     let mut out = [crate::ffi::ZqFieldDef::EMPTY; N];
     let mut i = 0;
     while i < members.len() {
@@ -390,5 +396,31 @@ mod tests {
             assert!(m.body.is_none());
             assert!(!matches!(m.value, ZqMemberValue::None));
         }
+    }
+
+    /// The const-table path the `#[zq_class(prototype_members = ..)]` macro
+    /// emits: a `&[ZqMemberDef]` becomes a `[ZqFieldDef; N]` at compile time,
+    /// in order, with the kind and payload carried across.
+    #[test]
+    fn member_fields_converts_a_const_table_in_order() {
+        const MEMBERS: &[ZqMemberDef] = &[
+            ZqMemberDef::method(c"a", noop, 0, 7),
+            ZqMemberDef::const_int(c"b", 42),
+            ZqMemberDef::const_str(c"c", c"hi"),
+        ];
+        const FIELDS: [crate::ffi::ZqFieldDef; 3] = member_fields(MEMBERS);
+
+        assert_eq!(FIELDS[0].kind, crate::ffi::ZQ_FIELD_FUNC);
+        assert_eq!(FIELDS[0].magic, 7);
+        assert!(FIELDS[0].body.is_some());
+
+        assert_eq!(FIELDS[1].kind, crate::ffi::ZQ_FIELD_INT);
+        assert_eq!(FIELDS[1].i64_val, 42);
+
+        assert_eq!(FIELDS[2].kind, crate::ffi::ZQ_FIELD_STR);
+        assert_eq!(
+            unsafe { std::ffi::CStr::from_ptr(FIELDS[2].str_val) },
+            c"hi"
+        );
     }
 }

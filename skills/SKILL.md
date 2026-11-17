@@ -38,8 +38,10 @@ name = "myext"                 # -> myext.dll / libmyext.so / libmyext.dylib
 crate-type = ["cdylib"]        # required
 
 [dependencies]
-zuqe_zapi = "0.5.0"            # the version whose ABI/API the host accepts
-zuqe_zapi_macros = "0.5.0"     # keep in step with `zuqe_zapi`
+# The version whose ABI/API the host accepts. The macros come from the same
+# crate (`zuqe_zapi::macros`, on by default); do not add `zuqe_zapi_macros`
+# yourself - `zuqe_zapi` pins the release it pairs with.
+zuqe_zapi = "0.6.0"
 ```
 
 ### Layout
@@ -136,35 +138,36 @@ exports. Use the host that ships with your target engine (the zuqe engine's
 
 ## 2. The proc macros
 
-Seven attribute macros and one derive, all from the `zuqe_zapi_macros` crate,
-and each must be imported. The runtime types (`ZqCtx`, `ZqValue`, `ZqCallInfo`,
-`ZqError`, ...) come from `zuqe_zapi`. So each source file that uses a macro
-needs both:
+Seven attribute macros and one derive, all re-exported as `zuqe_zapi::macros`
+(on by default via the `macros` feature), so they are imported from the same
+crate as the runtime types (`ZqCtx`, `ZqValue`, `ZqCallInfo`, `ZqError`, ...).
+The module keeps them apart from the runtime names:
 
 ```rust
-use zuqe_zapi::*;
-use zuqe_zapi_macros::{zq_class, zq_class_impl, zq_method, zq_static_method};
+use zuqe_zapi::macros::{zq_class, zq_class_impl};
+use zuqe_zapi::{ZqCallInfo, ZqCtx, ZqError, ZqValue};
 ```
 
 Import them per file rather than once in `lib.rs` - a new module that forgets its
 own `use` line will not compile, and that is the intended failure. Import only
 what that file uses.
 
-One name to watch: `#[derive(ZqGcTrace)]` is exported by `zuqe_zapi_macros`,
-while the `ZqGcTrace` _trait_ you implement comes from `zuqe_zapi`. They share a
-name but live in different namespaces, so both can be in scope at once. Most
-extensions hand-write `impl ZqGcTrace for ...` and never use the derive.
+One name to watch: `#[derive(ZqGcTrace)]` is re-exported as
+`zuqe_zapi::macros::ZqGcTrace` next to the `ZqGcTrace` _trait_ it implements
+(`zuqe_zapi::ZqGcTrace`). They share a name but live in different namespaces, so
+both can be in scope at once. Most extensions hand-write
+`impl ZqGcTrace for ...` and never use the derive.
 
-| Macro                                                   | Use for                                                                                                                                                                            | Shape                                                                                                     |
-| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `#[zq_module(name, exports = [...], finalize = f)]`     | one per module                                                                                                                                                                     | `fn module_init()` or `fn module_init(ctx: &ZqCtx) -> Result<(), ZqError>`                                |
-| `#[zq_function(name = "js", magic = N)]`                | a free function                                                                                                                                                                    | `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>`                            |
-| `#[zq_export(name = "js")]`                             | a value computed at module load                                                                                                                                                    | `fn f<'a>(ctx: ZqCtx<'a>) -> Result<ZqValue<'a>, ZqError>`                                                |
-| `#[zq_class(name = "Cls", payload = T, …)]`             | a JS class; only `name` is required. `payload` omitted = a stateless class (chapter 4.1); optional extras: `payload_no_gc` (chapter 8), `extends` (4.1), `prototype_members` (4.7) | on `struct Cls;`                                                                                          |
-| `#[zq_class_impl]`                                      | the class body                                                                                                                                                                     | on the inherent `impl Cls`; holds `fn constructor`, `#[zq_method]`, `#[zq_static_method]`                 |
-| `#[zq_method(name = "js", get, set, magic = N)]`        | an instance method (on the prototype)                                                                                                                                              | inside `#[zq_class_impl]`: `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>` |
-| `#[zq_static_method(name = "js", get, set, magic = N)]` | a static method (on the constructor)                                                                                                                                               | same shape as `#[zq_method]`                                                                              |
-| `#[derive(ZqGcTrace)]`                                  | mark every field of a payload struct                                                                                                                                               | on `struct Payload` (chapter 8)                                                                           |
+| Macro                                                   | Use for                                                                                                                                                                                                                                        | Shape                                                                                                     |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `#[zq_module(name, exports = [...], finalize = f)]`     | one per module                                                                                                                                                                                                                                 | `fn module_init()` or `fn module_init(ctx: &ZqCtx) -> Result<(), ZqError>`                                |
+| `#[zq_function(name = "js", magic = N)]`                | a free function                                                                                                                                                                                                                                | `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>`                            |
+| `#[zq_export(name = "js")]`                             | a value computed at module load                                                                                                                                                                                                                | `fn f<'a>(ctx: ZqCtx<'a>) -> Result<ZqValue<'a>, ZqError>`                                                |
+| `#[zq_class(name = "Cls", payload = T, …)]`             | a JS class; only `name` is required. `payload` omitted = a stateless class (chapter 4.1); optional extras: `payload_no_gc` (chapter 8), `extends` (4.1), `prototype_members` (4.7), `instance_call = path` (4.1, uncommon: callable instances) | on `struct Cls;`                                                                                          |
+| `#[zq_class_impl]`                                      | the class body                                                                                                                                                                                                                                 | on the inherent `impl Cls`; holds `fn constructor`, `#[zq_method]`, `#[zq_static_method]`                 |
+| `#[zq_method(name = "js", get, set, magic = N)]`        | an instance method (on the prototype)                                                                                                                                                                                                          | inside `#[zq_class_impl]`: `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>` |
+| `#[zq_static_method(name = "js", get, set, magic = N)]` | a static method (on the constructor)                                                                                                                                                                                                           | same shape as `#[zq_method]`                                                                              |
+| `#[derive(ZqGcTrace)]`                                  | mark every field of a payload struct                                                                                                                                                                                                           | on `struct Payload` (chapter 8)                                                                           |
 
 Rules:
 
@@ -186,8 +189,8 @@ unused). In a `trace` implementation the trace context is `gcx`.
 ### The smallest module
 
 ```rust
-use zuqe_zapi::*;
-use zuqe_zapi_macros::{zq_function, zq_module};
+use zuqe_zapi::macros::{zq_function, zq_module};
+use zuqe_zapi::{ZqCallInfo, ZqCtx, ZqError, ZqValue};
 
 #[zq_function(name = "version")]
 fn version<'a>(ctx: ZqCtx<'a>, _cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
@@ -466,26 +469,6 @@ loudly in debug builds (and trace callbacks assert they do not observe a
 borrowed payload). `payload` / `payload_mut` remain available but are
 deprecated; prefer `with_payload` / `with_payload_mut`.
 
-#### 历史备忘：`payload` / `payload_mut`（已弃用，`unsafe`）
-
-> 仅为兼容旧代码保留，今后可能删除。**不要再使用。**
-
-旧接口形如 `unsafe fn payload/payload_mut(ctx, val) -> Option<&T / &mut T>`，
-把 **GC 节点持有的 payload 存储** 伪装成可长期持有的 Rust 引用。其安全性无法
-由签名保证，典型 GC/别名坑包括：
-
-- **借用逃逸/跨 JS 调用重入**：持有返回引用期间调用 JS（如 `call_function`）
-  可能重入同类方法并再次获取可变访问，形成多个 `&mut` 别名（UB）。
-- **重复可变借用**：多次获取 `payload_mut` 返回的引用可并存，违反独占性。
-- **与 `take_payload` 并存导致 UAF**：在引用仍存活时 `take_payload` 会分离并
-  释放 payload，原引用悬垂（use-after-free，UB）。
-- **与 GC trace 并存导致别名**：在持有 `&mut` 期间触发分配/GC，trace 回调会以
-  共享方式读取同一 payload，与可变引用别名（UB）。
-
-因此旧接口现已标记为 `deprecated` 且改为 `unsafe`：即便调用者提供了“正确的实例”，
-也无法仅凭签名防止上述生命周期/重入/GC 交错问题。新代码一律使用
-`with_payload` / `with_payload_mut`（闭包作用域 + 借用守卫）。
-
 Any method may return a Promise - a method is not "sync" or "async", it just
 returns whatever the body returns (see 4.3).
 
@@ -535,6 +518,100 @@ Database.isOpen(t); // inherited static
 - The reverse direction needs nothing: `class Derived extends NativeBase` in a
   script already works, because the constructor trampoline derives the instance
   prototype from `new_target.prototype`.
+
+#### Callable instances (`instance_call`) - uncommon
+
+**Uncommon pattern.** JS class instances are not callable by default, and most
+APIs are easier to discover, type and debug as normal methods. Reach for
+`instance_call` only when the object **is** the operation:
+
+- a prepared-query handle: `const q = new Query(db, "select ..."); q(1, "x")`
+- an RPC / FFI stub: `const dev = new Device("usb0"); dev(0x01, buf)`
+- a cursor/stream handle that is advanced by calling it
+
+Everything else should be a method: `c.increment(5)`, not `c(5)`.
+
+An instance can be callable: `const h = new Handle(...); h(args)`. Declare the
+hook with `instance_call = path`; the host wires it into the instance's `[[Call]]`.
+`cc.this()` is the instance, so payload access is the same as in any method.
+
+```rust
+use std::cell::Cell;
+
+struct Counter {
+    n: Cell<i64>,
+}
+
+#[zq_class(name = "Counter", payload = Counter, payload_no_gc, instance_call = counter_call)]
+pub struct JsCounter;
+
+#[zq_class_impl]
+impl JsCounter {
+    fn constructor<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let start = if cc.is_empty() {
+            0
+        } else {
+            cc.arg_i32(ctx, 0)? as i64
+        };
+        JsCounter::new_instance(
+            ctx,
+            Counter {
+                n: Cell::new(start),
+            },
+        )
+    }
+}
+
+fn counter_call<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+    JsCounter::with_payload(cc.this(), |p| {
+        let step = if cc.is_empty() {
+            1
+        } else {
+            cc.arg_i32(ctx, 0)? as i64
+        };
+        p.n.set(p.n.get() + step);
+        Ok(ZqValue::number(p.n.get() as f64))
+    })
+    .unwrap_or_else(|| Err(ctx.throw_type("not a Counter")))
+}
+```
+
+```js
+const c = new Counter(10);
+c(); // 11
+c(5); // 16
+```
+
+- **`instance_call` does not make the class callable.** `Foo()` still throws (`must be
+called with new`); construction is `new Foo(...)` through `call`.
+- **Instances are callable, not constructors.** `new handle(...)` is rejected by
+  the engine before the hook runs.
+- The hook returns whatever the call should produce; it may be a Promise like any
+  other method.
+
+#### Historical note: `payload` / `payload_mut` (deprecated, `unsafe`)
+
+> Kept only for old code; may be removed. **Do not use it.**
+
+The old interface was `unsafe fn payload/payload_mut(ctx, val) -> Option<&T / &mut T>`:
+it presented the payload storage owned by a GC node as a long-lived Rust
+reference, and no signature can make that sound. The typical GC/aliasing traps:
+
+- **Borrow escape / re-entry across a JS call.** Calling JS while holding the
+  returned reference (e.g. `call_function`) can re-enter the same method and take
+  mutable access again — two aliasing `&mut` (UB).
+- **Repeated mutable borrows.** Two references from `payload_mut` can coexist,
+  violating exclusivity.
+- **UAF with `take_payload`.** Calling `take_payload` while the reference is alive
+  detaches and frees the payload; the reference dangles (use-after-free, UB).
+- **Aliasing with GC trace.** Allocating or collecting while holding `&mut` runs
+  the trace callback, which reads the same payload immutably — an alias to the
+  mutable reference (UB).
+
+The old interface is therefore `deprecated` and `unsafe`: even when the caller
+passes a correct instance, the signature cannot prevent the lifetime, re-entry and
+GC interleavings above. New code must use `with_payload` / `with_payload_mut`
+(closure scope + borrow guard).
 
 ### 4.2 Returning values
 
@@ -1333,7 +1410,7 @@ confirm it does something:
 | `arg_f64` treated as a type check                                     | `"5"` silently becomes `5`                                 | coercions are not checks - test `kind()` first (chapter 5)             |
 | release build                                                         | memory bugs become silent corruption                       | debug everywhere                                                       |
 | `panic!` / `unwrap()` / an index in a body, `finalize`, or `trace`    | process aborts (`panic in a function that cannot unwind`)  | return `Err(ctx.throw_*)`; never unwrap script-controlled data         |
-| calling JS / allocating / `take_payload` inside `with_payload*`        | re-entry, GC trace while borrowed, or use-after-take       | copy out/return from closure, then do JS-facing work outside           |
+| calling JS / allocating / `take_payload` inside `with_payload*`       | re-entry, GC trace while borrowed, or use-after-take       | copy out/return from closure, then do JS-facing work outside           |
 | `trace` doing more than marking                                       | heap use during collection                                 | only `gcx.mark(...)`                                                   |
 | a getter and a setter as two methods                                  | compile error: the JS name is published twice              | one body with `get, set`, branch on `cc.is_empty()`                    |
 | `instanceof` against a `new_function` value                           | `TypeError: operand 'prototype' property is not an object` | expose a class, not a bare function                                    |
@@ -1372,6 +1449,7 @@ in this table, it is not a `pub` method of `zuqe_zapi`.
 | a strict read; a non-string leaves a pending `TypeError` | `arg_string`                            |
 | a string enum -> `RangeError`                            | `arg_enum(ctx, n, &["a", "b"], "name")` |
 | which stacked JS name was called                         | `magic`                                 |
+| was this a `new` call (class constructor path)           | `flags`, `is_constructor`               |
 
 ### 10.3 `ZqValue` - inspect and convert
 
@@ -1476,15 +1554,15 @@ around an `await` behave as they do for any other Promise.
 
 ### 10.11 The declared surface
 
-| need                                                                                                                                                                                                                                       | call                                                                                                                                               |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| proc macros                                                                                                                                                                                                                                | `#[zq_module]`, `#[zq_function]`, `#[zq_export]`, `#[zq_class]`, `#[zq_class_impl]`, `#[zq_method]`, `#[zq_static_method]`, `#[derive(ZqGcTrace)]` |
-| generated per class                                                                                                                                                                                                                        | `Cls::{class_def, register, register_id, new_instance, with_payload, with_payload_mut, take_payload}` (`payload`/`payload_mut` deprecated), plus `item`, `items`                                  |
-| generated per `#[zq_function]`                                                                                                                                                                                                             | `f::{trampoline, call, item, items}`                                                                                                               |
-| generated per `#[zq_export]`                                                                                                                                                                                                               | `f::{item, items}` (no trampoline/call - a value is built once, not called)                                                                        |
-| a prototype whose members come from a table                                                                                                                                                                                                | `#[zq_class(prototype_members = ..)]` (compile time), or `class_install_prototype_members` (runtime)                                               |
-| a class value back as a handle                                                                                                                                                                                                             | `Class::from_def` (unsafe)                                                                                                                         |
-| the loaded dylib's resolved path (not the name JS imported it by), `None` if the host gave none. Its parent is where to resolve bundled resources. Call once in `module_init` and cache it; copy resources beside the dylib in production. | `module_path`                                                                                                                                      |
+| need                                                                                                                                                                                                                                       | call                                                                                                                                                             |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| proc macros                                                                                                                                                                                                                                | `#[zq_module]`, `#[zq_function]`, `#[zq_export]`, `#[zq_class]`, `#[zq_class_impl]`, `#[zq_method]`, `#[zq_static_method]`, `#[derive(ZqGcTrace)]`               |
+| generated per class                                                                                                                                                                                                                        | `Cls::{class_def, register, register_id, new_instance, with_payload, with_payload_mut, take_payload}` (`payload`/`payload_mut` deprecated), plus `item`, `items` |
+| generated per `#[zq_function]`                                                                                                                                                                                                             | `f::{trampoline, call, item, items}`                                                                                                                             |
+| generated per `#[zq_export]`                                                                                                                                                                                                               | `f::{item, items}` (no trampoline/call - a value is built once, not called)                                                                                      |
+| a prototype whose members come from a table                                                                                                                                                                                                | `#[zq_class(prototype_members = ..)]` (compile time), or `class_install_prototype_members` (runtime)                                                             |
+| a class value back as a handle                                                                                                                                                                                                             | `Class::from_def` (unsafe)                                                                                                                                       |
+| the loaded dylib's resolved path (not the name JS imported it by), `None` if the host gave none. Its parent is where to resolve bundled resources. Call once in `module_init` and cache it; copy resources beside the dylib in production. | `module_path`                                                                                                                                                    |
 
 ## 11. Host contract (outside this crate)
 
@@ -1541,8 +1619,7 @@ name = "myext"                 # -> libmyext.dylib / libmyext.so / myext.dll
 crate-type = ["cdylib"]
 
 [dependencies]
-zuqe_zapi = "0.5.0"
-zuqe_zapi_macros = "0.5.0"
+zuqe_zapi = "0.6.0"
 ```
 
 **src/lib.rs**
@@ -1560,11 +1637,11 @@ zuqe_zapi_macros = "0.5.0"
 //!     `promise_fut`/`spawn_event_job` for an async runtime or a stream);
 //!   * `finalize` only drops native state — it never calls a JS API.
 
-use zuqe_zapi::*;
-use zuqe_zapi_macros::{
+use zuqe_zapi::macros::{
     ZqGcTrace, zq_class, zq_class_impl, zq_export, zq_function, zq_method, zq_module,
     zq_static_method,
 };
+use zuqe_zapi::*;
 
 // ── module-level state (one per runtime, traced, finalized) ───────────────
 

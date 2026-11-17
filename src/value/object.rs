@@ -4,7 +4,7 @@
 use crate::{
     ZqCtx, ZqError,
     class::Class,
-    ffi::{ZQ_CONST_VALUE_SLOT_EXCEPTION, ZqApi, ZqPropertyDescriptorS, ZqRawValue},
+    ffi::{ZqApi, ZqPropertyDescriptorS, ZqRawValue},
 };
 
 use super::{ZqPropertyDescriptor, ZqValue, ZqValueType};
@@ -34,38 +34,16 @@ impl<'cx> ZqValue<'cx> {
     ) -> Result<ZqValue<'cx>, ZqError> {
         let api = ZqApi::singleton();
         let key = key.into();
-        let v = unsafe { (api.get_property)(ctx.raw, self.raw, key.raw()) };
-        if v == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(ZqValue::from(v))
-        }
-    }
-
-    #[deprecated(note = "use `get_property` instead")]
-    pub fn get(
-        &self,
-        ctx: ZqCtx<'cx>,
-        key: impl Into<ZqValue<'cx>>,
-    ) -> Result<ZqValue<'cx>, ZqError> {
-        self.get_property(ctx, key)
+        ZqValue::from_raw_checked(unsafe { (api.get_property)(ctx.raw, self.raw, key.raw()) })
     }
 
     /// Get a property by UTF-8 key without allocating an intermediate JS
     /// string (the host resolves the key to an interned atom).
     pub fn get_property_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Result<ZqValue<'cx>, ZqError> {
         let api = ZqApi::singleton();
-        let v = unsafe { (api.get_property_str)(ctx.raw, self.raw, key.as_ptr(), key.len()) };
-        if v == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(ZqValue::from(v))
-        }
-    }
-
-    #[deprecated(note = "use `get_property_str` instead")]
-    pub fn get_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Result<ZqValue<'cx>, ZqError> {
-        self.get_property_str(ctx, key)
+        ZqValue::from_raw_checked(unsafe {
+            (api.get_property_str)(ctx.raw, self.raw, key.as_ptr(), key.len())
+        })
     }
 
     /// Set a property.
@@ -80,16 +58,6 @@ impl<'cx> ZqValue<'cx> {
         let val = val.into();
         let r = unsafe { (api.set_property)(ctx.raw, self.raw, key.raw(), val.raw()) };
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
-    }
-
-    #[deprecated(note = "use `set_property` instead")]
-    pub fn set(
-        &self,
-        ctx: ZqCtx<'cx>,
-        key: impl Into<ZqValue<'cx>>,
-        val: impl Into<ZqValue<'cx>>,
-    ) -> Result<bool, ZqError> {
-        self.set_property(ctx, key, val)
     }
 
     /// Set a property by UTF-8 key without allocating an intermediate JS string.
@@ -107,16 +75,6 @@ impl<'cx> ZqValue<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
     }
 
-    #[deprecated(note = "use `set_property_str` instead")]
-    pub fn set_str(
-        &self,
-        ctx: ZqCtx<'cx>,
-        key: &str,
-        val: impl Into<ZqValue<'cx>>,
-    ) -> Result<bool, ZqError> {
-        self.set_property_str(ctx, key, val)
-    }
-
     /// Check whether a property exists.
     pub fn has_property(
         &self,
@@ -129,21 +87,11 @@ impl<'cx> ZqValue<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
     }
 
-    #[deprecated(note = "use `has_property` instead")]
-    pub fn has(&self, ctx: ZqCtx<'cx>, key: impl Into<ZqValue<'cx>>) -> Result<bool, ZqError> {
-        self.has_property(ctx, key)
-    }
-
     /// Check whether a property exists (UTF-8 key, no intermediate JS string).
     pub fn has_property_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Result<bool, ZqError> {
         let api = ZqApi::singleton();
         let r = unsafe { (api.has_property_str)(ctx.raw, self.raw, key.as_ptr(), key.len()) };
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
-    }
-
-    #[deprecated(note = "use `has_property_str` instead")]
-    pub fn has_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Result<bool, ZqError> {
-        self.has_property_str(ctx, key)
     }
 
     /// Delete a property.
@@ -158,21 +106,11 @@ impl<'cx> ZqValue<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
     }
 
-    #[deprecated(note = "use `del_property` instead")]
-    pub fn delete(&self, ctx: ZqCtx<'cx>, key: impl Into<ZqValue<'cx>>) -> Result<bool, ZqError> {
-        self.del_property(ctx, key)
-    }
-
     /// Delete a property by UTF-8 key without allocating an intermediate JS string.
     pub fn del_property_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Result<bool, ZqError> {
         let api = ZqApi::singleton();
         let r = unsafe { (api.delete_property_str)(ctx.raw, self.raw, key.as_ptr(), key.len()) };
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
-    }
-
-    #[deprecated(note = "use `del_property_str` instead")]
-    pub fn delete_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Result<bool, ZqError> {
-        self.del_property_str(ctx, key)
     }
 
     // ── property definition (descriptor) ──
@@ -192,17 +130,6 @@ impl<'cx> ZqValue<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(()) }
     }
 
-    #[deprecated(note = "use `define_property` instead")]
-    pub fn define(
-        &self,
-        ctx: ZqCtx<'cx>,
-        key: impl Into<ZqValue<'cx>>,
-        val: impl Into<ZqValue<'cx>>,
-        flags: u32,
-    ) -> Result<(), ZqError> {
-        self.define_property(ctx, key, val, flags)
-    }
-
     /// Define a UTF-8-keyed data property with attributes `flags`.
     pub fn define_property_str(
         &self,
@@ -217,17 +144,6 @@ impl<'cx> ZqValue<'cx> {
             (api.define_property_str)(ctx.raw, self.raw, key.as_ptr(), key.len(), val.raw(), flags)
         };
         if r < 0 { Err(ZqError) } else { Ok(()) }
-    }
-
-    #[deprecated(note = "use `define_property_str` instead")]
-    pub fn define_str(
-        &self,
-        ctx: ZqCtx<'cx>,
-        key: &str,
-        val: impl Into<ZqValue<'cx>>,
-        flags: u32,
-    ) -> Result<(), ZqError> {
-        self.define_property_str(ctx, key, val, flags)
     }
 
     /// Define `key` as an accessor property. Pass `ZqValue::undefined()` for an
@@ -388,12 +304,9 @@ impl<'cx> ZqValue<'cx> {
         include_symbols: bool,
     ) -> Result<ZqValue<'cx>, ZqError> {
         let api = ZqApi::singleton();
-        let v = unsafe { (api.get_own_property_names)(ctx.raw, self.raw, include_symbols as i32) };
-        if v == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(ZqValue::from(v))
-        }
+        ZqValue::from_raw_checked(unsafe {
+            (api.get_own_property_names)(ctx.raw, self.raw, include_symbols as i32)
+        })
     }
 
     /// Get the array-like `length` (`LengthOfArrayLike`).
@@ -436,7 +349,7 @@ impl<'cx> ZqValue<'cx> {
         let api = ZqApi::singleton();
         let method = method.into();
         let mut argv: Vec<ZqRawValue> = args.iter().map(|v| v.raw()).collect();
-        let v = unsafe {
+        ZqValue::from_raw_checked(unsafe {
             (api.invoke)(
                 ctx.raw,
                 self.raw,
@@ -444,12 +357,7 @@ impl<'cx> ZqValue<'cx> {
                 argv.len(),
                 argv.as_mut_ptr(),
             )
-        };
-        if v == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(ZqValue::from(v))
-        }
+        })
     }
 
     /// Invoke `self[method](...args)` by UTF-8 name with `self` as `this`.
@@ -461,7 +369,7 @@ impl<'cx> ZqValue<'cx> {
     ) -> Result<ZqValue<'cx>, ZqError> {
         let api = ZqApi::singleton();
         let mut argv: Vec<ZqRawValue> = args.iter().map(|v| v.raw()).collect();
-        let v = unsafe {
+        ZqValue::from_raw_checked(unsafe {
             (api.invoke_str)(
                 ctx.raw,
                 self.raw,
@@ -470,12 +378,7 @@ impl<'cx> ZqValue<'cx> {
                 argv.len(),
                 argv.as_mut_ptr(),
             )
-        };
-        if v == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(ZqValue::from(v))
-        }
+        })
     }
 
     /// `Array.prototype.push` — implemented as `arr.push(val)`.

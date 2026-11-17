@@ -53,22 +53,26 @@ pub unsafe fn take_object_payload_ptr(val: ZqValue<'_>) -> *mut c_void {
     unsafe { (api.take_object_payload)(val.raw()) }
 }
 
-/// Establish the process-wide `ZqApi` singleton. Idempotent: sets it only on
-/// the first call. A later call with a *different* pointer means two hosts or a
-/// re-registered module — checked in debug builds (`debug_assert_eq!`), and
-/// silently ignored in release.
+/// Establish the process-wide `ZqApi` singleton. Idempotent, first-wins: sets it
+/// only on the first call. A later call with a *different* pointer means two
+/// hosts or a re-registered module — checked in debug builds (`debug_assert_eq!`),
+/// and silently ignored in release (the first table stays in effect).
 pub fn zapi_init(api: *const ZqApi) {
-    ZqApi::ZAPI_SINGLETON.with(|g| {
-        let curr = g.get();
-        if curr.is_null() {
-            g.set(api);
-        } else {
+    let api = api as *mut ZqApi;
+    match crate::ZAPI_SINGLETON.compare_exchange(
+        std::ptr::null_mut(),
+        api,
+        Ordering::Release,
+        Ordering::Relaxed,
+    ) {
+        Ok(_) => {}
+        Err(existing) => {
             debug_assert_eq!(
-                curr, api,
+                existing, api,
                 "zapi_init called twice with different api pointers"
             );
         }
-    });
+    }
 }
 
 /// Host-provided canonical dylib path (NUL-terminated), stashed by the
@@ -133,7 +137,7 @@ pub fn is_borrowed(ptr: *mut c_void) -> bool {
     if ptr.is_null() {
         return false;
     }
-    BORROWED_PAYLOADS.with(|t| t.borrow().iter().any(|&p| p == ptr))
+    BORROWED_PAYLOADS.with(|t| t.borrow().contains(&ptr))
 }
 
 /// **Internal**: RAII guard for a payload borrow.

@@ -17,8 +17,10 @@ use crate::{
     ffi::{
         ZQ_CONST_VALUE_SLOT_EXCEPTION, ZQ_CONST_VALUE_SLOT_FALSE, ZQ_CONST_VALUE_SLOT_INFINITY,
         ZQ_CONST_VALUE_SLOT_MINUS_INFINITY, ZQ_CONST_VALUE_SLOT_NAN, ZQ_CONST_VALUE_SLOT_NULL,
-        ZQ_CONST_VALUE_SLOT_TRUE, ZQ_CONST_VALUE_SLOT_UNDEFINED, ZQ_CONST_VALUE_SLOT_ZERO, ZqApi,
-        ZqRawValue,
+        ZQ_CONST_VALUE_SLOT_TRUE, ZQ_CONST_VALUE_SLOT_UNDEFINED, ZQ_CONST_VALUE_SLOT_ZERO,
+        ZQ_VALUE_TYPE_BIGINT, ZQ_VALUE_TYPE_BOOL, ZQ_VALUE_TYPE_EXCEPTION, ZQ_VALUE_TYPE_FUNCTION,
+        ZQ_VALUE_TYPE_NULL, ZQ_VALUE_TYPE_NUMBER, ZQ_VALUE_TYPE_OBJECT, ZQ_VALUE_TYPE_STRING,
+        ZQ_VALUE_TYPE_SYMBOL, ZQ_VALUE_TYPE_UNDEFINED, ZqApi, ZqRawValue,
     },
 };
 
@@ -40,11 +42,35 @@ pub enum ZqValueType {
 }
 
 impl ZqValueType {
+    /// Decode a raw `ZQ_VALUE_TYPE_*` discriminant; `None` for an unknown value.
+    ///
+    /// The host is contracted to return one of the constants. This replaces a
+    /// `transmute`, which would be undefined behaviour on an out-of-range `i32`.
+    pub fn from_raw(v: i32) -> Option<Self> {
+        Some(match v {
+            ZQ_VALUE_TYPE_UNDEFINED => Self::Undefined,
+            ZQ_VALUE_TYPE_NULL => Self::Null,
+            ZQ_VALUE_TYPE_BOOL => Self::Bool,
+            ZQ_VALUE_TYPE_NUMBER => Self::Number,
+            ZQ_VALUE_TYPE_STRING => Self::String,
+            ZQ_VALUE_TYPE_SYMBOL => Self::Symbol,
+            ZQ_VALUE_TYPE_FUNCTION => Self::Function,
+            ZQ_VALUE_TYPE_OBJECT => Self::Object,
+            ZQ_VALUE_TYPE_BIGINT => Self::BigInt,
+            ZQ_VALUE_TYPE_EXCEPTION => Self::Exception,
+            _ => return None,
+        })
+    }
+
     /// The JS `typeof` name ("undefined", "boolean", ... "object").
+    ///
+    /// `Null` yields `"object"` on purpose: it mirrors `typeof null`, which the
+    /// spec and every engine report as `"object"`. This is `typeof` semantics,
+    /// not `Type(x)`.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Undefined => "undefined",
-            Self::Null => "object", // JS quirk: `typeof null` is "object"
+            Self::Null => "object",
             Self::Bool => "boolean",
             Self::Number => "number",
             Self::String => "string",
@@ -122,35 +148,20 @@ impl<'cx> ZqValue<'cx> {
     /// Create a String value.
     pub fn new_string(ctx: ZqCtx<'cx>, s: &str) -> Result<Self, ZqError> {
         let api = ZqApi::singleton();
-        let raw = unsafe { (api.new_string)(ctx.raw, s.as_ptr(), s.len()) };
-        if raw == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(Self::from(raw))
-        }
+        Self::from_raw_checked(unsafe { (api.new_string)(ctx.raw, s.as_ptr(), s.len()) })
     }
 
     /// Create a plain object with `%Object.prototype%`.
     pub fn new_object(ctx: ZqCtx<'cx>) -> Result<Self, ZqError> {
         let api = ZqApi::singleton();
-        let raw = unsafe { (api.new_object)(ctx.raw) };
-        if raw == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(Self::from(raw))
-        }
+        Self::from_raw_checked(unsafe { (api.new_object)(ctx.raw) })
     }
 
     /// Create a plain object with prototype `proto` (null prototype when
     /// `proto` is `null`/`undefined`).
     pub fn new_object_with_proto(ctx: ZqCtx<'cx>, proto: ZqValue<'cx>) -> Result<Self, ZqError> {
         let api = ZqApi::singleton();
-        let raw = unsafe { (api.new_object_with_proto)(ctx.raw, proto.raw()) };
-        if raw == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(Self::from(raw))
-        }
+        Self::from_raw_checked(unsafe { (api.new_object_with_proto)(ctx.raw, proto.raw()) })
     }
 
     /// Create an Array from `elements`.
@@ -158,62 +169,39 @@ impl<'cx> ZqValue<'cx> {
         let api = ZqApi::singleton();
         // `ZqValue` is `repr(transparent)` over `ZqRawValue`, so the slice can
         // be reinterpreted without copying.
-        let raw = unsafe {
+        Self::from_raw_checked(unsafe {
             (api.new_array)(
                 ctx.raw,
                 elements.len(),
                 elements.as_ptr().cast::<ZqRawValue>(),
             )
-        };
-        if raw == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(Self::from(raw))
-        }
+        })
     }
 
     /// Create a Symbol with description `desc`.
     pub fn new_symbol(ctx: ZqCtx<'cx>, desc: &str) -> Result<Self, ZqError> {
         let api = ZqApi::singleton();
-        let raw = unsafe { (api.new_symbol)(ctx.raw, desc.as_ptr(), desc.len()) };
-        if raw == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(Self::from(raw))
-        }
+        Self::from_raw_checked(unsafe { (api.new_symbol)(ctx.raw, desc.as_ptr(), desc.len()) })
     }
 
     /// Create a BigInt from an `i64`.
     pub fn new_bigint_i64(ctx: ZqCtx<'cx>, v: i64) -> Result<Self, ZqError> {
         let api = ZqApi::singleton();
-        let raw = unsafe { (api.new_bigint_i64)(ctx.raw, v) };
-        if raw == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(Self::from(raw))
-        }
+        Self::from_raw_checked(unsafe { (api.new_bigint_i64)(ctx.raw, v) })
     }
 
     /// Create a BigInt from a `u64`.
     pub fn new_bigint_u64(ctx: ZqCtx<'cx>, v: u64) -> Result<Self, ZqError> {
         let api = ZqApi::singleton();
-        let raw = unsafe { (api.new_bigint_u64)(ctx.raw, v) };
-        if raw == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(Self::from(raw))
-        }
+        Self::from_raw_checked(unsafe { (api.new_bigint_u64)(ctx.raw, v) })
     }
 
     /// Create (but do not throw) an `Error` value of `err_type`.
     pub fn new_error(ctx: ZqCtx<'cx>, err_type: ZqErrorType, msg: &str) -> Result<Self, ZqError> {
         let api = ZqApi::singleton();
-        let raw = unsafe { (api.new_error)(ctx.raw, err_type as i32, msg.as_ptr(), msg.len()) };
-        if raw == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(Self::from(raw))
-        }
+        Self::from_raw_checked(unsafe {
+            (api.new_error)(ctx.raw, err_type as i32, msg.as_ptr(), msg.len())
+        })
     }
 
     /// Create a callable backed by a native body function.
@@ -233,12 +221,9 @@ impl<'cx> ZqValue<'cx> {
     ) -> Result<Self, ZqError> {
         let api = ZqApi::singleton();
         let name_val = Self::new_string(ctx, name)?;
-        let raw = unsafe { (api.new_builtin_function)(ctx.raw, body, name_val.raw(), magic) };
-        if raw == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(Self::from(raw))
-        }
+        Self::from_raw_checked(unsafe {
+            (api.new_builtin_function)(ctx.raw, body, name_val.raw(), magic)
+        })
     }
 }
 
@@ -305,17 +290,32 @@ impl<'cx> ZqValue<'cx> {
         ZqApi::singleton().const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION]
     }
 
+    /// Wrap a raw engine result, turning the exception sentinel into `Err`.
+    ///
+    /// The one spelling of the "call an FFI entry, then compare against the
+    /// exception sentinel" shape that every value-returning wrapper needs. The
+    /// sentinel must never become a `ZqValue` (see the `From<ZqRawValue>`
+    /// assertion), so callers go through here rather than `ZqValue::from`.
+    #[inline]
+    pub(crate) fn from_raw_checked(raw: ZqRawValue) -> Result<Self, ZqError> {
+        if raw == ZqApi::singleton().const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
+            Err(ZqError)
+        } else {
+            Ok(Self::from(raw))
+        }
+    }
+
     /// The kind of JS value.
     pub fn kind(&self) -> ZqValueType {
         let api = ZqApi::singleton();
-        unsafe {
-            let t = (api.get_type_of)(self.raw);
-            debug_assert!(
-                (crate::ffi::ZQ_VALUE_TYPE_UNDEFINED..=crate::ffi::ZQ_VALUE_TYPE_EXCEPTION)
-                    .contains(&t)
-            );
-            std::mem::transmute::<i32, ZqValueType>(t)
-        }
+        let t = unsafe { (api.get_type_of)(self.raw) };
+        ZqValueType::from_raw(t).unwrap_or_else(|| {
+            // The host is contracted to return a `ZQ_VALUE_TYPE_*` value. A
+            // stray one must not become UB (a `transmute` of an out-of-range
+            // `i32` would), so fall back and flag the breach.
+            debug_assert!(false, "host returned unknown ZqValueType discriminant {t}");
+            ZqValueType::Object
+        })
     }
 
     /// true if the value is JS `undefined`.
@@ -403,17 +403,7 @@ impl<'cx> ZqValue<'cx> {
     /// Coerce to a JS string value.
     pub fn to_jsstring(self, ctx: ZqCtx) -> Result<Self, ZqError> {
         let api = ZqApi::singleton();
-        let sval = unsafe { (api.to_string)(ctx.raw, self.raw) };
-        if sval == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(Self::from(sval))
-        }
-    }
-
-    #[deprecated(note = "use `::to_jsstring` instead")]
-    pub fn to_js_string(self, ctx: ZqCtx) -> Result<Self, ZqError> {
-        self.to_jsstring(ctx)
+        Self::from_raw_checked(unsafe { (api.to_string)(ctx.raw, self.raw) })
     }
 
     /// Get Symbol's description and encode to utf8
@@ -470,11 +460,13 @@ impl<'cx> ZqValue<'cx> {
         if n < 0 {
             return Err(ZqError);
         }
+        // The host contract is `n == len`; clamp anyway so a host breach can
+        // never make `set_len` expose uninitialised memory (UB).
+        let n = usize::try_from(n).map_or(0, |n| n.min(len));
 
-        // SAFETY: `read_string_utf8` wrote exactly `n` bytes (n == len when
-        // buf_len == len, which is guaranteed by the preceding measure call), so
+        // SAFETY: `read_string_utf8` wrote exactly `n` bytes (n <= len), so
         // exposing the first `n` bytes never reads uninitialised memory.
-        unsafe { buf.set_len(n as usize) };
+        unsafe { buf.set_len(n) };
 
         // The engine already replaces invalid sequences with U+FFFD (allow_invalid
         // = false), so `buf` is valid UTF-8; move it into the String (no realloc)
@@ -494,11 +486,6 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    #[deprecated(note = "use `::string_read_utf8` instead")]
-    pub fn to_utf8_string(&self, ctx: ZqCtx<'cx>) -> Result<String, ZqError> {
-        self.string_read_utf8(ctx)
-    }
-
     /// Coerce `self` value to a Rust `String` using JS `ToString` semantics, then
     /// read it out.
     ///
@@ -514,5 +501,30 @@ impl<'cx> ZqValue<'cx> {
     /// throws — e.g. a `Symbol` — and the usual `?` propagation applies.)
     pub fn coerce_string(&self, ctx: ZqCtx<'cx>) -> Result<String, ZqError> {
         self.to_jsstring(ctx).and_then(|s| s.string_read_utf8(ctx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_type_decodes_every_discriminant_and_rejects_unknown() {
+        for t in [
+            ZqValueType::Undefined,
+            ZqValueType::Null,
+            ZqValueType::Bool,
+            ZqValueType::Number,
+            ZqValueType::String,
+            ZqValueType::Symbol,
+            ZqValueType::Function,
+            ZqValueType::Object,
+            ZqValueType::BigInt,
+            ZqValueType::Exception,
+        ] {
+            assert_eq!(ZqValueType::from_raw(t as i32), Some(t));
+        }
+        assert_eq!(ZqValueType::from_raw(-1), None);
+        assert_eq!(ZqValueType::from_raw(10), None);
     }
 }

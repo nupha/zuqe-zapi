@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2026 John Ray <996351336@qq.com>
 
+// The macros expand to `::zuqe_zapi::...` paths, which must also resolve from
+// inside this crate itself (doctests included).
+extern crate self as zuqe_zapi;
+
 pub mod call_info;
 pub mod channel;
 pub mod class;
@@ -32,6 +36,11 @@ pub use {
     value::{ZqBufKind, ZqPropertyDescriptor, ZqTypedArrayElem, ZqValue, ZqValueType},
 };
 
+/// Procedural macros, re-exported from the paired `zuqe_zapi_macros` release
+/// (on by default; `default-features = false` drops the proc-macro dependency).
+#[cfg(feature = "macros")]
+pub mod macros;
+
 /// High-level helpers for the opaque runtime identity handle [`ZqRuntime`]
 /// (defined in `ffi`; kept out of the FFI layer, which stays pure ABI).
 impl ZqRuntime {
@@ -44,30 +53,36 @@ impl ZqRuntime {
     }
 }
 
-impl ZqApi {
-    thread_local! {
-        pub(crate) static ZAPI_SINGLETON: std::cell::Cell<*const ZqApi> = const { std::cell::Cell::new(std::ptr::null()) };
-    }
+/// Process-wide `ZqApi` singleton pointer, set once by [`__private::zapi_init`].
+///
+/// The host's function-pointer table is **process-global** — one table serves
+/// every runtime that imports the module (its entries are pure function
+/// pointers, and `const_values` are compile-time NaN-boxed handles) — so an
+/// `AtomicPtr` (not a thread-local) is what lets *any* thread observe the table
+/// after the first registration. Registration is first-wins; see `zapi_init`.
+pub(crate) static ZAPI_SINGLETON: std::sync::atomic::AtomicPtr<ZqApi> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-    /// The process-wide `ZqApi` singleton, established by [`__private::zapi_init`]
-    /// (the module entry `zq_module_register` runs it before any body executes).
+impl ZqApi {
+    /// The process-wide `ZqApi` singleton, established by
+    /// [`__private::zapi_init`] (the module entry `zq_module_register` runs it
+    /// before any body executes).
     ///
-    /// The caller **must** have called `zapi_init` first — i.e. only use this inside
-    /// a body / module init. It is a programming error otherwise: `debug_assertions`
-    /// builds panic via `unwrap`, release builds use `unwrap_unchecked` (UB).
+    /// The caller **must** have registered first — only use this inside a body /
+    /// module init. Using it beforehand is a programming error and aborts:
+    /// handing back a dangling reference would be undefined behaviour.
     #[inline]
     pub fn singleton() -> &'static Self {
-        let api = Self::ZAPI_SINGLETON.with(|g| g.get());
-
-        // SAFETY: the caller guarantees `zapi_init` already ran
-        #[cfg(debug_assertions)]
-        unsafe {
-            debug_assert!(!api.is_null());
-            api.as_ref().unwrap()
+        use std::sync::atomic::Ordering;
+        let api = ZAPI_SINGLETON.load(Ordering::Acquire);
+        if api.is_null() {
+            // No host table yet: a body ran before `zq_module_register`. A
+            // dangling `&ZqApi` would be UB, so fail loudly instead.
+            eprintln!("zuqe_zapi: ZqApi::singleton() used before zapi_init");
+            std::process::abort();
         }
-        #[cfg(not(debug_assertions))]
-        unsafe {
-            api.as_ref().unwrap_unchecked()
-        }
+        // SAFETY: non-null, set once by `zapi_init`, and the host's table lives
+        // for the whole process.
+        unsafe { &*api }
     }
 }

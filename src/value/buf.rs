@@ -8,8 +8,7 @@ use crate::{
         ZQ_BUF_TYPED_ARRAY_BIGINT64, ZQ_BUF_TYPED_ARRAY_BIGUINT64, ZQ_BUF_TYPED_ARRAY_FLOAT16,
         ZQ_BUF_TYPED_ARRAY_FLOAT32, ZQ_BUF_TYPED_ARRAY_FLOAT64, ZQ_BUF_TYPED_ARRAY_INT8,
         ZQ_BUF_TYPED_ARRAY_INT16, ZQ_BUF_TYPED_ARRAY_INT32, ZQ_BUF_TYPED_ARRAY_UINT8,
-        ZQ_BUF_TYPED_ARRAY_UINT8C, ZQ_BUF_TYPED_ARRAY_UINT16, ZQ_BUF_TYPED_ARRAY_UINT32,
-        ZQ_CONST_VALUE_SLOT_EXCEPTION, ZqApi,
+        ZQ_BUF_TYPED_ARRAY_UINT8C, ZQ_BUF_TYPED_ARRAY_UINT16, ZQ_BUF_TYPED_ARRAY_UINT32, ZqApi,
     },
 };
 
@@ -149,13 +148,9 @@ impl<'cx> ZqValue<'cx> {
         bytes: &[u8],
     ) -> Result<ZqValue<'cx>, ZqError> {
         let api = ZqApi::singleton();
-        let v =
-            unsafe { (api.new_buf_from_bytes)(ctx.raw, kind as i32, bytes.as_ptr(), bytes.len()) };
-        if v == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(ZqValue::from(v))
-        }
+        ZqValue::from_raw_checked(unsafe {
+            (api.new_buf_from_bytes)(ctx.raw, kind as i32, bytes.as_ptr(), bytes.len())
+        })
     }
 
     /// Create an `ArrayBuffer` by copying `bytes`.

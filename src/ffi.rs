@@ -6,12 +6,12 @@ use std::ffi::{c_char, c_void};
 /// ABI (binary layout) contract version (high 16 bits of `ZqModuleInfo.version`).
 ///
 /// Meaning: memory layout and function pointer signatures of the `ZqApi` table and structs.
-pub const ZQ_ABI_VERSION: u16 = 3;
+pub const ZQ_ABI_VERSION: u16 = 4;
 
 /// API (feature) version (low 16 bits of `ZqModuleInfo.version`).
 ///
 /// Meaning: capability tier provided by the `ZqApi` table, independent of binary layout.
-pub const ZQ_API_VERSION: u16 = 2;
+pub const ZQ_API_VERSION: u16 = 3;
 
 /// Pack ABI and API versions into a single u32: high 16 bits = ABI, low 16 bits = API.
 pub const ZQ_VERSION_PACKED: u32 = ((ZQ_ABI_VERSION as u32) << 16) | (ZQ_API_VERSION as u32);
@@ -222,7 +222,18 @@ pub struct ZqCallInfoS {
     /// Magic value set at registration (`cc.magic()`), used for dispatching one
     /// body across multiple methods.
     pub magic: i32,
+    /// Call flags (`ZQ_CALL_FLAG_*`), e.g. whether the object was invoked with
+    /// `new`. Appended; older hosts leave it zero.
+    pub flags: i32,
 }
+
+/// `ZqCallInfoS.flags` — the object was invoked with `new` (constructor call).
+///
+/// The zapi class constructor path always sets it. A callable instance is not a
+/// constructor (`new obj(...)` is rejected before `instance_call`), so its hook
+/// sees this bit clear — reserved for engines that later allow constructable
+/// host instances.
+pub const ZQ_CALL_FLAG_CONSTRUCTOR: i32 = 1 << 0;
 
 /// A PromiseCapability Record (ECMA-262 §27.5.1.1), filled by
 /// `new_promise_capability`.
@@ -331,6 +342,25 @@ pub type ZqDropFn = unsafe extern "C" fn(data: *mut c_void);
 ///   - -1 = Error (reject the promise)
 pub type ZqAsyncIterFetchFn =
     unsafe extern "C" fn(env: ZqRawCtx, opaque: *mut c_void, ret_val: *mut ZqRawValue) -> i32;
+
+/// FFI callback for `new_async_iterator_ex`: custom `return(value)` handling.
+///
+/// Called on the JS thread when JS calls `return(value)`.
+/// Returns:
+/// * `0` — no custom result; the host resolves `return()` with
+///   `{value, done: true}`.
+/// * `1` — `*ret_promise` is a Promise whose settlement becomes `return()`'s
+///   result (await an async cancel, or reject).
+/// * `< 0` — error; the pending exception is thrown.
+///
+/// `opaque` is released right after this returns (or once an in-flight
+/// `fetch_fn` settles), so async work must not depend on it afterwards.
+pub type ZqAsyncIterReturnFn = unsafe extern "C" fn(
+    env: ZqRawCtx,
+    opaque: *mut c_void,
+    value: ZqRawValue,
+    ret_promise: *mut ZqRawValue,
+) -> i32;
 
 // ── constant value slot indices ──
 
@@ -623,9 +653,6 @@ pub struct ZqClassDef {
     pub finalize: Option<unsafe extern "C" fn(rt: *mut c_void, opaque: *mut c_void)>,
     pub gc_trace: Option<unsafe extern "C" fn(trace_ctx: *mut ZqGcTraceCtxS, opaque: *mut c_void)>,
     pub call: Option<unsafe extern "C" fn(env: ZqRawCtx, info: *mut ZqCallInfoS) -> ZqRawValue>,
-    pub has_instance: Option<
-        unsafe extern "C" fn(env: ZqRawCtx, obj: ZqRawValue, class_def: *const ZqClassDef) -> i32,
-    >,
 
     // ── v6: unified field entries (mirror `FieldDef`) ──
     /// Constructor arity (`ClassCtorDef.length`).
@@ -639,6 +666,14 @@ pub struct ZqClassDef {
     pub static_entries_len: usize,
     /// Static members on the constructor (`Cls.method` / `Cls.prop`).
     pub static_entries: *const ZqFieldDef,
+
+    /// Called when an instance is invoked as a function (`obj(...)`).
+    ///
+    /// `None` = instances are not callable. zapi instances are callable but not
+    /// constructors: `new obj(...)` is rejected by the engine before this hook
+    /// runs. Use the class constructor (`call`) for construction.
+    pub instance_call:
+        Option<unsafe extern "C" fn(env: ZqRawCtx, info: *mut ZqCallInfoS) -> ZqRawValue>,
 }
 
 // Descriptor structs are immutable after registration; the contained pointers
@@ -1263,15 +1298,10 @@ pub struct ZqApi {
         unsafe extern "C" fn(env: ZqRawCtx, out: *mut ZqPromiseCapabilityS) -> i32,
 
     // ── async iterator ──
-    /// Create an async iterable/iterator driven by `fetch_fn` on the JS thread.
-    ///
-    /// ECMA-262: the Async Iterable Interface (§27.1.1.3) /
-    /// %AsyncIteratorPrototype% (§27.1.4).
-    ///
-    /// The host owns `opaque` and calls `drop_fn(opaque)` exactly once when the
-    /// iterator is closed/dropped. After that, `fetch_fn`/`trace_fn` are not
-    /// called for it again.
-    /// Returns the iterator object, or the exception sentinel on error.
+    /// Deprecated alias of [`Self::new_async_iterator_ex`], kept so extensions
+    /// built against older zapi keep loading. New code (zapi 0.6+) must use the
+    /// `_ex` entry.
+    #[deprecated(note = "use new_async_iterator_ex (zapi 0.6+)")]
     pub new_async_iterator: unsafe extern "C" fn(
         env: ZqRawCtx,
         fetch_fn: ZqAsyncIterFetchFn,
@@ -1339,4 +1369,29 @@ pub struct ZqApi {
         members: *const ZqMemberDef,
         len: usize,
     ) -> i32,
+
+    //
+    // --- ABI 4 ---
+    //
+    /// Create an async iterator with custom `return(value)` handling.
+    ///
+    /// This is the entry new code must use (zapi 0.6+); it accepts an optional
+    /// `return_fn`. When JS calls `return(value)`, the host invokes it and uses
+    /// its result to settle the returned Promise (see [`ZqAsyncIterReturnFn`]).
+    /// `None` behaves exactly like the deprecated [`Self::new_async_iterator`].
+    ///
+    /// The host owns `opaque` and calls `drop_fn(opaque)` exactly once — on
+    /// `return()`, when the iterator is garbage-collected, or when the last
+    /// in-flight fetch settles, whichever comes last. It may run during GC:
+    /// release host resources only, never call back into the host. After it
+    /// fires, `fetch_fn`/`trace_fn`/`return_fn` are not called for `opaque`
+    /// again.
+    pub new_async_iterator_ex: unsafe extern "C" fn(
+        env: ZqRawCtx,
+        fetch_fn: ZqAsyncIterFetchFn,
+        trace_fn: Option<ZqGcTraceFn>,
+        drop_fn: ZqDropFn,
+        return_fn: Option<ZqAsyncIterReturnFn>,
+        opaque: *mut c_void,
+    ) -> ZqRawValue,
 }

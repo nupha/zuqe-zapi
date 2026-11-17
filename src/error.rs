@@ -149,3 +149,26 @@ impl<'cx> ZqCtx<'cx> {
         ZqValue::from(unsafe { (api.take_exception)(self.raw) })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_type_round_trips_every_discriminant() {
+        for t in [
+            ZqErrorType::Eval,
+            ZqErrorType::Range,
+            ZqErrorType::Reference,
+            ZqErrorType::Syntax,
+            ZqErrorType::Type,
+            ZqErrorType::Uri,
+            ZqErrorType::Internal,
+            ZqErrorType::Aggregate,
+        ] {
+            assert_eq!(ZqErrorType::from_raw(t as i32), Some(t));
+        }
+        assert_eq!(ZqErrorType::from_raw(-1), None);
+        assert_eq!(ZqErrorType::from_raw(8), None);
+    }
+}

@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2026 John Ray <996351336@qq.com>
 
-use std::{ffi::c_void, future::Future, pin::Pin, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    future::Future,
+    pin::Pin,
+    sync::{Mutex, OnceLock},
+};
 
 use crate::{
     ZqError, ZqGcTraceCtx, ZqValue,
@@ -18,8 +24,17 @@ use super::ZqCtx;
 /// executor once (module init) instead of threading it through every call.
 pub type ZqExecutor = fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>);
 
-/// The executor registered by [`set_default_executor`], if any.
-static DEFAULT_EXECUTOR: OnceLock<ZqExecutor> = OnceLock::new();
+/// Executors registered by [`set_default_executor`], keyed by [`ZqRuntime::id`].
+///
+/// Keyed per runtime because two runtimes can share a process (and a thread): a
+/// single process-global slot would let the second `set_default_executor` be
+/// silently ignored. `Mutex` exists only to satisfy `Sync`; access stays on the
+/// JS thread and never actually contends.
+static DEFAULT_EXECUTORS: OnceLock<Mutex<HashMap<usize, ZqExecutor>>> = OnceLock::new();
+
+fn default_executors() -> &'static Mutex<HashMap<usize, ZqExecutor>> {
+    DEFAULT_EXECUTORS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Naming: the root says what the caller gets, the suffix says how the work runs.
 ///
@@ -31,8 +46,9 @@ static DEFAULT_EXECUTOR: OnceLock<ZqExecutor> = OnceLock::new();
 ///
 /// The `promise_` prefix is the JS-side contract, so it never mixes into the
 /// `spawn_*` family: those return a `ZqWakeSender`, and calling that a promise
-/// would be a lie. (`new_async_iterator` is the one exception — it also hands
-/// JS a deferred object, but is an `AsyncIterable` rather than a Promise.)
+/// would be a lie. (The async iterator constructors — `new_async_iterator_ex`
+/// and its deprecated alias — are the one exception: they also hand JS a
+/// deferred object, but it is an `AsyncIterable` rather than a Promise.)
 ///
 /// Within `promise_fut*`, two optional suffixes in this fixed order:
 ///
@@ -56,22 +72,33 @@ impl<'cx> ZqCtx<'cx> {
     /// executor has no per-call state — an extension that owns a runtime keeps
     /// it in a `static` and submits from there.
     pub fn set_default_executor(&self, executor: ZqExecutor) {
-        let _ = DEFAULT_EXECUTOR.set(executor);
-        debug_assert!(
-            DEFAULT_EXECUTOR
-                .get()
-                .is_some_and(|e| std::ptr::eq(*e as *const (), executor as *const ())),
-            "set_default_executor: an executor is already registered; the first one wins"
-        );
+        let key = self.runtime().id();
+        let mut map = default_executors()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match map.get(&key) {
+            None => {
+                map.insert(key, executor);
+            }
+            Some(existing) => debug_assert!(
+                std::ptr::eq(*existing as *const (), executor as *const ()),
+                "set_default_executor: this runtime already registered a different executor; the first one wins"
+            ),
+        }
     }
 
     /// The registered executor, or an internal error when none was registered.
     fn default_executor(&self) -> Result<ZqExecutor, ZqError> {
-        DEFAULT_EXECUTOR.get().copied().ok_or_else(|| {
-            self.throw_internal(
-                "no default executor: call ctx.set_default_executor() at module init",
-            )
-        })
+        default_executors()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&self.runtime().id())
+            .copied()
+            .ok_or_else(|| {
+                self.throw_internal(
+                    "no default executor: call ctx.set_default_executor() at module init",
+                )
+            })
     }
 }
 
@@ -322,14 +349,22 @@ impl<'cx> ZqCtx<'cx> {
             reject: cap.reject.raw(),
         });
         launch(tx);
-        unsafe {
+        let raw = Box::into_raw(state);
+        let r = unsafe {
             (api.add_job)(
                 self.raw,
                 promise_run::<T, C>,
                 Some(promise_trace::<T, C>),
                 promise_drop::<T, C>,
-                Box::into_raw(state).cast::<c_void>(),
-            );
+                raw.cast::<c_void>(),
+            )
+        };
+        if r < 0 {
+            // The host refused the job, so `promise_drop` will never run.
+            // Reclaim the boxed state here rather than leaking it and leaving
+            // the Promise pending forever.
+            drop(unsafe { Box::from_raw(raw) });
+            return Err(ZqError);
         }
 
         Ok(cap.promise)
@@ -383,8 +418,12 @@ where
                     // (e.g. via `ZqCtx::throw_*`), reject with that exception
                     // and consume it; otherwise use a generic reason.
                     let reason = cx.take_exception();
+                    // If allocation failed there is no string to reject with;
+                    // `undefined` is a valid rejection reason, whereas `unwrap`
+                    // would abort across the `extern "C"` boundary.
                     let reason = if reason.is_undefined() {
-                        ZqValue::new_string(cx, "async work failed").unwrap()
+                        ZqValue::new_string(cx, "async work failed")
+                            .unwrap_or_else(|_| ZqValue::undefined())
                     } else {
                         reason
                     };
@@ -401,7 +440,9 @@ where
         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
             // Worker ended without delivering — deterministic reject.
             state.convert.take();
-            let reason = ZqValue::new_string(cx, "async work dropped without a result").unwrap();
+            // Fall back to `undefined` rather than aborting if allocation fails.
+            let reason = ZqValue::new_string(cx, "async work dropped without a result")
+                .unwrap_or_else(|_| ZqValue::undefined());
             let _ = cx.call_function(ZqValue::from(state.reject), ZqValue::undefined(), &[reason]);
             0 // Done
         }

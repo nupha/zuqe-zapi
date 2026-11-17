@@ -18,7 +18,7 @@ use std::marker::PhantomData;
 
 use crate::{
     ZqError, ZqMember, ZqRawCtx, ZqRuntime, ZqValue,
-    ffi::{ZQ_CONST_VALUE_SLOT_EXCEPTION, ZqApi, ZqCallInfoS, ZqClassDef, ZqMemberDef, ZqRawValue},
+    ffi::{ZqApi, ZqCallInfoS, ZqClassDef, ZqMemberDef, ZqRawValue},
 };
 
 #[derive(Debug)]
@@ -81,12 +81,9 @@ impl<'cx> ZqCtx<'cx> {
     /// Look up a property on the global object (`globalThis[name]`).
     pub fn get_global_str(&self, name: &str) -> Result<ZqValue<'cx>, ZqError> {
         let api = ZqApi::singleton();
-        let v = unsafe { (api.get_global_str)(self.raw, name.as_ptr(), name.len()) };
-        if v == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(ZqValue::from(v))
-        }
+        ZqValue::from_raw_checked(unsafe {
+            (api.get_global_str)(self.raw, name.as_ptr(), name.len())
+        })
     }
 
     /// Assign a property on the global object (`globalThis[name] = val`).
@@ -122,13 +119,9 @@ impl<'cx> ZqCtx<'cx> {
             argv: raw_args.as_ptr(),
             argc: raw_args.len(),
             magic: 0,
+            flags: 0,
         };
-        let ret = unsafe { (api.call)(self.raw, &mut info) };
-        if ret == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(ZqValue::from(ret))
-        }
+        ZqValue::from_raw_checked(unsafe { (api.call)(self.raw, &mut info) })
     }
 
     /// Invoke `target` as a constructor: `new target(...args)`.
@@ -146,13 +139,9 @@ impl<'cx> ZqCtx<'cx> {
             argv: raw_args.as_ptr(),
             argc: raw_args.len(),
             magic: 0,
+            flags: 0,
         };
-        let ret = unsafe { (api.construct)(self.raw, &mut info) };
-        if ret == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(ZqValue::from(ret))
-        }
+        ZqValue::from_raw_checked(unsafe { (api.construct)(self.raw, &mut info) })
     }
 
     /// Register a global GC trace callback for values the extension holds
@@ -195,12 +184,7 @@ impl<'cx> ZqCtx<'cx> {
     /// `#[zq_method]` instead of reaching for this.
     pub fn class_prototype(&self, class_id: i32) -> Result<ZqValue<'cx>, ZqError> {
         let api = ZqApi::singleton();
-        let raw = unsafe { (api.class_prototype)(self.raw, class_id) };
-        if raw == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
-            Err(ZqError)
-        } else {
-            Ok(ZqValue::from(raw))
-        }
+        ZqValue::from_raw_checked(unsafe { (api.class_prototype)(self.raw, class_id) })
     }
 
     /// Install members on the prototype of a registered class.
@@ -257,10 +241,12 @@ impl<'cx> ZqCtx<'cx> {
     ) -> Result<ZqValue<'cx>, ZqError> {
         let api = ZqApi::singleton();
         let r = unsafe { (api.new_instance)(self.raw, def, payload) };
-        if r == 0 || r == api.const_values[ZQ_CONST_VALUE_SLOT_EXCEPTION] {
+        // The host reports "not a host-class instance" as raw `0`, distinct
+        // from the exception sentinel that `from_raw_checked` handles.
+        if r == 0 {
             Err(ZqError)
         } else {
-            Ok(ZqValue::from(r))
+            ZqValue::from_raw_checked(r)
         }
     }
 
