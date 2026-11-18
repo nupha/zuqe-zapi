@@ -62,7 +62,11 @@ mod tests {
         Ok(ZqValue::undefined())
     }
 
-    #[zq_module(name = "macros_feature", exports = [add, Counter, Callable])]
+    #[zq_module(
+        name = "macros_feature",
+        version = "9.9.9",
+        exports = [add, Counter, Callable]
+    )]
     fn module_init() {}
 
     /// The body is empty on purpose: compiling this module is the test.
@@ -73,5 +77,12 @@ mod tests {
             "`instance_call = path` must reach the class def"
         );
         assert!(Counter::class_def().instance_call.is_none());
+    }
+
+    /// The entry point takes the host table, its size and the path, and returns
+    /// the extension's own descriptor, so nothing is host-allocated.
+    #[test]
+    fn module_entry_point_shape() {
+        let _: crate::ffi::ZqModuleRegisterFn = zq_module_register;
     }
 }

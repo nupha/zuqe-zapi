@@ -4,7 +4,6 @@
 //! Internal types used by `zapi-macros`. Not part of the public API.
 
 use std::{
-    cell::RefCell,
     ffi::{CStr, c_char, c_void},
     sync::atomic::{AtomicPtr, Ordering},
 };
@@ -57,18 +56,24 @@ pub unsafe fn take_object_payload_ptr(val: ZqValue<'_>) -> *mut c_void {
 /// only on the first call. A later call with a *different* pointer means two
 /// hosts or a re-registered module — checked in debug builds (`debug_assert_eq!`),
 /// and silently ignored in release (the first table stays in effect).
+///
+/// The generated `zq_module_register` compares the host-passed table size with
+/// `size_of::<ZqApi>()` *before* calling this, so a table of the wrong layout
+/// never reaches here.
 pub fn zapi_init(api: *const ZqApi) {
-    let api = api as *mut ZqApi;
+    debug_assert!(!api.is_null(), "zapi_init: null ZqApi table");
+
+    let api_ptr = api as *mut ZqApi;
     match crate::ZAPI_SINGLETON.compare_exchange(
         std::ptr::null_mut(),
-        api,
+        api_ptr,
         Ordering::Release,
         Ordering::Relaxed,
     ) {
         Ok(_) => {}
         Err(existing) => {
             debug_assert_eq!(
-                existing, api,
+                existing, api_ptr,
                 "zapi_init called twice with different api pointers"
             );
         }
@@ -76,21 +81,20 @@ pub fn zapi_init(api: *const ZqApi) {
 }
 
 /// Host-provided canonical dylib path (NUL-terminated), stashed by the
-/// generated `zq_module_register` from `ZqModuleInfo.path`. Atomic since
+/// generated `zq_module_register` from its `path` argument. Atomic since
 /// registration and later method/init calls may run on different threads.
 /// The host leaks the string, so the pointer is valid for the process
 /// lifetime. Statics are per-dylib (each dlopen'd library has its own copy
 /// of this crate), so concurrent modules don't collide.
 static MODULE_PATH: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Called by the generated `zq_module_register` with `ZqModuleInfo.path`.
+/// Called by the generated `zq_module_register` with the host-provided path.
 pub fn path_init(ptr: *const c_char) {
     MODULE_PATH.store(ptr as *mut c_char, Ordering::Release);
 }
 
-/// Canonical filesystem path of the dylib this extension was loaded from,
-/// as provided by the host at registration (`None` when the host predates
-/// the field or no path was given).
+/// Canonical filesystem path of the dylib this extension was loaded from, as
+/// provided by the host at registration (`None` when no path was given).
 pub fn module_path() -> Option<&'static str> {
     let ptr = MODULE_PATH.load(Ordering::Acquire);
     if ptr.is_null() {
@@ -105,7 +109,7 @@ pub fn module_path() -> Option<&'static str> {
 
 #[cfg(debug_assertions)]
 thread_local! {
-    static BORROWED_PAYLOADS: RefCell<Vec<*mut c_void>> = const { RefCell::new(Vec::new()) };
+    static BORROWED_PAYLOADS: std::cell::RefCell<Vec<*mut c_void>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// **Internal**: mark `ptr` as borrowed by a `with_payload*` scope.

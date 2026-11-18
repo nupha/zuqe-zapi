@@ -125,9 +125,11 @@ cargo build          # debug while developing; `--release` when you ship
 Everything past the build is the **host's** territory - how it locates the
 library, what the import specifier looks like, whether the mapping outlives the
 call. The ABI guarantees only this: the host `dlopen`s the file, finds
-`zq_module_register`, hands it a `ZqApi` table, and calls what the module
-exports. Use the host that ships with your target engine (the zuqe engine's
-`zjs` example is one) and follow its docs for the loading rules.
+`zq_module_register`, and hands it a `ZqApi` table plus the dylib path.
+`#[zq_module]` templates that whole entry point - ABI handshake, `ZqModuleInfo`
+descriptor, `module_path()` - so you write none of it. For the mechanics, read
+the macro's generated code. Use the host that ships with your target engine (the
+zuqe engine's `zjs` example is one) and follow its docs for the loading rules.
 
 - **Develop in debug.** A debug host turns a memory bug into an assertion instead
   of silent corruption; ship a release build once it is clean.
@@ -160,7 +162,7 @@ both can be in scope at once. Most extensions hand-write
 
 | Macro                                                   | Use for                                                                                                                                                                                                                                        | Shape                                                                                                     |
 | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `#[zq_module(name, exports = [...], finalize = f)]`     | one per module                                                                                                                                                                                                                                 | `fn module_init()` or `fn module_init(ctx: &ZqCtx) -> Result<(), ZqError>`                                |
+| `#[zq_module(name, version = "1.2.3", exports = [...], finalize = f)]` | one per module                                                                                                                                                                                                                                 | `fn module_init()` or `fn module_init(ctx: &ZqCtx) -> Result<(), ZqError>`                                |
 | `#[zq_function(name = "js", magic = N)]`                | a free function                                                                                                                                                                                                                                | `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>`                            |
 | `#[zq_export(name = "js")]`                             | a value computed at module load                                                                                                                                                                                                                | `fn f<'a>(ctx: ZqCtx<'a>) -> Result<ZqValue<'a>, ZqError>`                                                |
 | `#[zq_class(name = "Cls", payload = T, …)]`             | a JS class; only `name` is required. `payload` omitted = a stateless class (chapter 4.1); optional extras: `payload_no_gc` (chapter 8), `extends` (4.1), `prototype_members` (4.7), `instance_call = path` (4.1, uncommon: callable instances) | on `struct Cls;`                                                                                          |
