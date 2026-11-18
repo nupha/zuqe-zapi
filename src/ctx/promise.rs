@@ -46,9 +46,8 @@ fn default_executors() -> &'static Mutex<HashMap<usize, ZqExecutor>> {
 ///
 /// The `promise_` prefix is the JS-side contract, so it never mixes into the
 /// `spawn_*` family: those return a `ZqWakeSender`, and calling that a promise
-/// would be a lie. (The async iterator constructors — `new_async_iterator_ex`
-/// and its deprecated alias — are the one exception: they also hand JS a
-/// deferred object, but it is an `AsyncIterable` rather than a Promise.)
+/// would be a lie. (`new_async_iterator` is the one exception: it also hands
+/// JS a deferred object, but it is an `AsyncIterable` rather than a Promise.)
 ///
 /// Within `promise_fut*`, two optional suffixes in this fixed order:
 ///

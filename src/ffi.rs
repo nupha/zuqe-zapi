@@ -5,13 +5,35 @@ use std::ffi::{c_char, c_void};
 
 /// ABI (binary layout) contract version (high 16 bits of `ZqModuleInfo.version`).
 ///
-/// Meaning: memory layout and function pointer signatures of the `ZqApi` table and structs.
+/// Meaning: memory layout and function pointer signatures of the `ZqApi` table
+/// and the shared structs. Changes to any of these affect the ABI version:
+/// `ZqApi`, `ZqModuleInfo`, `ZqClassDef`, `ZqFieldDef`, `ZqMemberDef`,
+/// `ZqCallInfoS`, `ZqPromiseCapabilityS`, `ZqPropertyDescriptorS`,
+/// `ZqWakeHandleS`, `ZqGcTraceCtxS`, `ZqRuntime`, `ZqRawCtxS`, and the
+/// `ZqBodyFn` / `ZqWorkFn` / `ZqConvertFn` / `ZqFieldValueFn` / `ZqGcTraceFn` /
+/// `ZqJobRunFn` / `ZqJobTraceFn` / `ZqDropFn` / `ZqAsyncIterFetchFn` /
+/// `ZqAsyncIterReturnFn` signatures.
 pub const ZQ_ABI_VERSION: u16 = 4;
+
+/// The oldest ABI whose layouts this crate still describes.
+///
+/// This crate owns the wire layouts, so it — not the host — knows how far back
+/// an extension can be decoded. A host that advertises a lower minimum than
+/// this would be claiming knowledge it does not have; hosts assert
+/// `host_min >= ZQ_ABI_MIN` at compile time.
+pub const ZQ_ABI_MIN: u16 = 4;
 
 /// API (feature) version (low 16 bits of `ZqModuleInfo.version`).
 ///
 /// Meaning: capability tier provided by the `ZqApi` table, independent of binary layout.
 pub const ZQ_API_VERSION: u16 = 3;
+
+/// The oldest API tier this crate still describes.
+///
+/// Same reasoning as [`ZQ_ABI_MIN`]. The table is append-only, so every entry a
+/// tier-1 or tier-2 extension can call is still present; below this the
+/// bindings would have dropped an entry an extension of that tier may use.
+pub const ZQ_API_MIN: u16 = 1;
 
 /// Pack ABI and API versions into a single u32: high 16 bits = ABI, low 16 bits = API.
 pub const ZQ_VERSION_PACKED: u32 = ((ZQ_ABI_VERSION as u32) << 16) | (ZQ_API_VERSION as u32);
@@ -107,6 +129,8 @@ pub const fn merge_fields<const N: usize>(
 /// `#[zq_class(prototype_members = ...)]` holds. Names are NUL-terminated C
 /// strings that must stay valid for the duration of the call — the host
 /// interns them, so nothing is retained.
+///
+/// Layout changes here affect `ZQ_ABI_VERSION`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ZqMemberDef {
@@ -194,14 +218,19 @@ pub const ZQ_BUF_TYPED_ARRAY_BIGUINT64: i32 = 27;
 /// or key on the pointer itself via [`ZqRuntime::id`](crate::ZqRuntime::id). The
 /// same handle is returned by `get_runtime` and passed to a module's
 /// runtime-finalize hook.
+///
+/// Layout changes here affect `ZQ_ABI_VERSION`.
 pub struct ZqRuntime([u8; 0]);
 
+/// Layout changes here affect `ZQ_ABI_VERSION`.
 pub struct ZqRawCtxS([u8; 0]);
 
 /// Raw FFI handle for execution context.
 pub type ZqRawCtx = *mut ZqRawCtxS;
 
 /// ABI representation of an engine value (GC node handle). **Not a newtype** — a raw `u64` type alias.
+///
+/// Layout changes here affect `ZQ_ABI_VERSION`.
 pub type ZqRawValue = u64;
 
 /// Callback info containing target / this / args / magic.
@@ -209,6 +238,8 @@ pub type ZqRawValue = u64;
 /// Success values do **not** go through this struct — the `body` returns the
 /// result directly as the return value. On error, return `value_exception`;
 /// the pending exception is obtained via `take_exception` / `exception`.
+///
+/// Layout changes here affect `ZQ_ABI_VERSION`.
 #[repr(C)]
 pub struct ZqCallInfoS {
     /// The called function object.
@@ -237,6 +268,8 @@ pub const ZQ_CALL_FLAG_CONSTRUCTOR: i32 = 1 << 0;
 
 /// A PromiseCapability Record (ECMA-262 §27.5.1.1), filled by
 /// `new_promise_capability`.
+///
+/// Layout changes here affect `ZQ_ABI_VERSION`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ZqPromiseCapabilityS {
@@ -256,6 +289,8 @@ pub const ZQ_PROP_KIND_ACCESSOR: i32 = 1;
 /// A property descriptor (ECMA-262 §6.2.5), filled by
 /// `get_own_property_descriptor`. A property's attributes are always fully
 /// present once it exists, so `flags` carries the actual `ZQ_PROP_*` values.
+///
+/// Layout changes here affect `ZQ_ABI_VERSION`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ZqPropertyDescriptorS {
@@ -276,6 +311,8 @@ pub struct ZqPropertyDescriptorS {
 /// **The return value IS the JS value**: on success, return the result handle;
 /// on error, return the `value_exception` sentinel (same convention as quickjs's
 /// `JS_EXCEPTION`). See `ZqApi::new_waker` / `wake` / `drop_waker`.
+///
+/// Layout changes here affect `ZQ_ABI_VERSION`.
 #[repr(C)]
 pub struct ZqWakeHandleS([u8; 0]);
 
@@ -289,40 +326,55 @@ pub struct ZqWakeHandleS([u8; 0]);
 ///
 /// Do **not** store this pointer across ticks — it is only valid during the
 /// callback that receives it.
+///
+/// Layout changes here affect `ZQ_ABI_VERSION`.
 #[repr(C)]
 pub struct ZqGcTraceCtxS([u8; 0]);
 
+/// Signature changes here affect `ZQ_ABI_VERSION`.
 pub type ZqBodyFn = unsafe extern "C" fn(env: ZqRawCtx, cc: *mut ZqCallInfoS) -> ZqRawValue;
 
 /// FFI form of the `promise_threaded` work closure: executes once on a spawned
 /// thread, returns a raw pointer to `Box<T>` (T is the extension-defined result
 /// type). `work_data` is consumed and freed by the work fn; it must not contain
 /// GC-managed JS values.
+///
+/// Signature changes here affect `ZQ_ABI_VERSION`.
 pub type ZqWorkFn = unsafe extern "C" fn(work_data: *mut c_void) -> *mut c_void;
 
 /// FFI form of the promise `convert` closure: executes once on the JS
 /// thread, converts the work result `Box<T>` into a JS value (consuming and
 /// freeing the Box). On failure, throws an exception and returns
 /// `value_exception`.
+///
+/// Signature changes here affect `ZQ_ABI_VERSION`.
 pub type ZqConvertFn = unsafe extern "C" fn(env: ZqRawCtx, result: *mut c_void) -> ZqRawValue;
 
 /// `ZqFieldDef::value_fn` signature: builds a JS value with env and writes the
 /// raw handle into `*out`. Returns 0 on success, non-zero on failure. Only used
 /// with `ZQ_FIELD_VALUE`.
+///
+/// Signature changes here affect `ZQ_ABI_VERSION`.
 pub type ZqFieldValueFn = unsafe extern "C" fn(env: ZqRawCtx, out: *mut ZqRawValue) -> i32;
 
 /// Global (thread-local) GC trace callback: called by the host on every GC
 /// cycle to inform the GC about JS values held in native storage (thread_local,
 /// etc.) via `ZqGcTraceCtx::mark`. Same signature as the class payload
 /// `ZqClassDef.gc_trace`, registered via `gc_set_trace_func`.
+///
+/// Signature changes here affect `ZQ_ABI_VERSION`.
 pub type ZqGcTraceFn = unsafe extern "C" fn(gcx: *mut ZqGcTraceCtxS, target: *mut c_void);
 
 // ── job queue (cross-thread async bridge) ──
 /// Job run callback. Runs on the JS thread once per event-loop tick.
 /// Returns: 0 = Done, 1 = Block (re-queue next tick), 2 = Continue
 /// (re-queue without keeping the process alive), <0 = error (treated as Done).
+///
+/// Signature changes here affect `ZQ_ABI_VERSION`.
 pub type ZqJobRunFn = unsafe extern "C" fn(data: *mut c_void, env: ZqRawCtx) -> i32;
 /// Optional GC trace for JS values held inside `data`.
+///
+/// Signature changes here affect `ZQ_ABI_VERSION`.
 pub type ZqJobTraceFn = unsafe extern "C" fn(data: *mut c_void, gcx: *mut ZqGcTraceCtxS);
 /// Generic disposer for an extension-owned opaque pointer.
 ///
@@ -331,6 +383,8 @@ pub type ZqJobTraceFn = unsafe extern "C" fn(data: *mut c_void, gcx: *mut ZqGcTr
 /// it calls `drop_fn(data)` exactly once when the owning object is discarded
 /// (job leaves the queue, async iterator closed). Callers that pass a borrowed
 /// or `'static` pointer must supply a no-op. Must not panic across the ABI.
+///
+/// Signature changes here affect `ZQ_ABI_VERSION`.
 pub type ZqDropFn = unsafe extern "C" fn(data: *mut c_void);
 
 // ── async iterator fetch callback ──
@@ -340,10 +394,12 @@ pub type ZqDropFn = unsafe extern "C" fn(data: *mut c_void);
 ///   - 1 = Done (iteration complete)
 ///   - 2 = Wait (value not ready, retry next tick)
 ///   - -1 = Error (reject the promise)
+///
+/// Signature changes here affect `ZQ_ABI_VERSION`.
 pub type ZqAsyncIterFetchFn =
     unsafe extern "C" fn(env: ZqRawCtx, opaque: *mut c_void, ret_val: *mut ZqRawValue) -> i32;
 
-/// FFI callback for `new_async_iterator_ex`: custom `return(value)` handling.
+/// FFI callback for `new_async_iterator`: custom `return(value)` handling.
 ///
 /// Called on the JS thread when JS calls `return(value)`.
 /// Returns:
@@ -355,6 +411,8 @@ pub type ZqAsyncIterFetchFn =
 ///
 /// `opaque` is released right after this returns (or once an in-flight
 /// `fetch_fn` settles), so async work must not depend on it afterwards.
+///
+/// Signature changes here affect `ZQ_ABI_VERSION`.
 pub type ZqAsyncIterReturnFn = unsafe extern "C" fn(
     env: ZqRawCtx,
     opaque: *mut c_void,
@@ -401,6 +459,8 @@ pub const ZQ_CONST_VALUE_SLOT_EXCEPTION: usize = 8;
 ///
 /// `kind` determines which slots are active; remaining slots must be `None`/`null`/0.
 /// Use `ZqFieldDef::func` and other const constructors to ensure consistency.
+///
+/// Layout changes here affect `ZQ_ABI_VERSION`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ZqFieldDef {
@@ -646,6 +706,8 @@ impl ZqFieldDef {
 /// The host translates `ZqClassDef` into its internal `ClassDef` and registers
 /// it. `call` is the constructor body; `proto_entries` / `static_entries` are
 /// the members on the prototype (instance) and constructor (static).
+///
+/// Layout changes here affect `ZQ_ABI_VERSION`.
 #[repr(C)]
 pub struct ZqClassDef {
     pub name: *const c_char,
@@ -670,8 +732,8 @@ pub struct ZqClassDef {
     /// Called when an instance is invoked as a function (`obj(...)`).
     ///
     /// `None` = instances are not callable. zapi instances are callable but not
-    /// constructors: `new obj(...)` is rejected by the engine before this hook
-    /// runs. Use the class constructor (`call`) for construction.
+    /// constructors: `new obj(...)` is rejected before this hook runs. Use the
+    /// class constructor (`call`) for construction.
     pub instance_call:
         Option<unsafe extern "C" fn(env: ZqRawCtx, info: *mut ZqCallInfoS) -> ZqRawValue>,
 }
@@ -685,6 +747,8 @@ unsafe impl Sync for ZqClassDef {}
 // ──────────────────────────────────────
 
 /// Module registration info, generated by the `#[zq_module]` macro.
+///
+/// Layout changes here affect `ZQ_ABI_VERSION`.
 #[repr(C)]
 #[derive(Default)]
 pub struct ZqModuleInfo {
@@ -774,6 +838,8 @@ impl ZqModuleInfo {
 /// ECMA-262 language operations, then built-in object factories and bulk
 /// buffer facilities. Within each area, entries are grouped by function.
 /// New fields must still only be appended at the end.
+///
+/// Layout changes here affect `ZQ_ABI_VERSION`.
 #[repr(C)]
 pub struct ZqApi {
     // ── host-provided constant value handles ──
@@ -884,6 +950,28 @@ pub struct ZqApi {
     /// Returns 1/0, or -1 on error.
     pub instanceof_class:
         unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue, class_def: *const ZqClassDef) -> i32,
+
+    /// The prototype object of a class previously passed to `register_class`.
+    /// This is how an extension reaches its own class prototype without
+    /// allocating a probe instance and asking `Object.getPrototypeOf`.
+    ///
+    /// Returns the `exception` sentinel when `class_id` is not registered.
+    pub class_prototype: unsafe extern "C" fn(env: ZqRawCtx, class_id: i32) -> ZqRawValue,
+
+    /// Installs members on the prototype of a registered class.
+    ///
+    /// Every name must be new: a name already on the prototype, or repeated
+    /// within `members`, throws a `TypeError` naming it. Nothing is replaced.
+    /// Not atomic — entries before a failing one stay installed — which is why
+    /// this is the fallback and `#[zq_class(prototype_members = ..)]` is not:
+    /// a declared table is installed while the class is set up, so it can
+    /// refuse the whole class.
+    pub class_install_prototype_members: unsafe extern "C" fn(
+        env: ZqRawCtx,
+        class_id: i32,
+        members: *const ZqMemberDef,
+        len: usize,
+    ) -> i32,
 
     // ── exception ──
     /// Raise `val` as the pending exception (an arbitrary value, not only an
@@ -1298,15 +1386,25 @@ pub struct ZqApi {
         unsafe extern "C" fn(env: ZqRawCtx, out: *mut ZqPromiseCapabilityS) -> i32,
 
     // ── async iterator ──
-    /// Deprecated alias of [`Self::new_async_iterator_ex`], kept so extensions
-    /// built against older zapi keep loading. New code (zapi 0.6+) must use the
-    /// `_ex` entry.
-    #[deprecated(note = "use new_async_iterator_ex (zapi 0.6+)")]
+    /// Create an async iterator with custom `return(value)` handling.
+    ///
+    /// The optional `return_fn` handles `return(value)`: the host invokes it and
+    /// uses its result to settle the returned Promise (see
+    /// [`ZqAsyncIterReturnFn`]). `None` makes `return()` resolve with
+    /// `{value, done: true}` immediately.
+    ///
+    /// The host owns `opaque` and calls `drop_fn(opaque)` exactly once — on
+    /// `return()`, when the iterator is garbage-collected, or when the last
+    /// in-flight fetch settles, whichever comes last. It may run during GC:
+    /// release host resources only, never call back into the host. After it
+    /// fires, `fetch_fn`/`trace_fn`/`return_fn` are not called for `opaque`
+    /// again.
     pub new_async_iterator: unsafe extern "C" fn(
         env: ZqRawCtx,
         fetch_fn: ZqAsyncIterFetchFn,
         trace_fn: Option<ZqGcTraceFn>,
         drop_fn: ZqDropFn,
+        return_fn: Option<ZqAsyncIterReturnFn>,
         opaque: *mut c_void,
     ) -> ZqRawValue,
 
@@ -1344,54 +1442,4 @@ pub struct ZqApi {
         dst_len: usize,
         offset: usize,
     ) -> i64,
-
-    //
-    // --- ABI 3 ---
-    //
-    /// The prototype object of a class previously passed to `register_class`.
-    /// This is how an extension reaches its own class prototype without
-    /// allocating a probe instance and asking `Object.getPrototypeOf`.
-    ///
-    /// Returns the `exception` sentinel when `class_id` is not registered.
-    pub class_prototype: unsafe extern "C" fn(env: ZqRawCtx, class_id: i32) -> ZqRawValue,
-
-    /// Installs members on the prototype of a registered class.
-    ///
-    /// Every name must be new: a name already on the prototype, or repeated
-    /// within `members`, throws a `TypeError` naming it. Nothing is replaced.
-    /// Not atomic — entries before a failing one stay installed — which is why
-    /// this is the fallback and `#[zq_class(prototype_members = ..)]` is not:
-    /// a declared table is installed while the class is set up, so it can
-    /// refuse the whole class.
-    pub class_install_prototype_members: unsafe extern "C" fn(
-        env: ZqRawCtx,
-        class_id: i32,
-        members: *const ZqMemberDef,
-        len: usize,
-    ) -> i32,
-
-    //
-    // --- ABI 4 ---
-    //
-    /// Create an async iterator with custom `return(value)` handling.
-    ///
-    /// This is the entry new code must use (zapi 0.6+); it accepts an optional
-    /// `return_fn`. When JS calls `return(value)`, the host invokes it and uses
-    /// its result to settle the returned Promise (see [`ZqAsyncIterReturnFn`]).
-    /// `None` behaves exactly like the deprecated [`Self::new_async_iterator`].
-    ///
-    /// The host owns `opaque` and calls `drop_fn(opaque)` exactly once — on
-    /// `return()`, when the iterator is garbage-collected, or when the last
-    /// in-flight fetch settles, whichever comes last. It may run during GC:
-    /// release host resources only, never call back into the host. After it
-    /// fires, `fetch_fn`/`trace_fn`/`return_fn` are not called for `opaque`
-    /// again.
-    pub new_async_iterator_ex: unsafe extern "C" fn(
-        env: ZqRawCtx,
-        fetch_fn: ZqAsyncIterFetchFn,
-        trace_fn: Option<ZqGcTraceFn>,
-        drop_fn: ZqDropFn,
-        return_fn: Option<ZqAsyncIterReturnFn>,
-        opaque: *mut c_void,
-    ) -> ZqRawValue,
 }

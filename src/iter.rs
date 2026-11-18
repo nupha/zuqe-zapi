@@ -51,7 +51,7 @@ impl<'cx> ZqCtx<'cx> {
         let opaque = Box::into_raw(boxed) as *mut c_void;
 
         ZqValue::from_raw_checked(unsafe {
-            (api.new_async_iterator_ex)(
+            (api.new_async_iterator)(
                 self.raw,
                 async_iter_next_trampoline::<T>,
                 None,
