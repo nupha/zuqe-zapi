@@ -26,7 +26,7 @@ pub const ZQ_ABI_MIN: u16 = 4;
 /// API (feature) version (low 16 bits of `ZqModuleInfo.version`).
 ///
 /// Meaning: capability tier provided by the `ZqApi` table, independent of binary layout.
-pub const ZQ_API_VERSION: u16 = 3;
+pub const ZQ_API_VERSION: u16 = 1;
 
 /// The oldest API tier this crate still describes.
 ///
@@ -36,13 +36,36 @@ pub const ZQ_API_VERSION: u16 = 3;
 pub const ZQ_API_MIN: u16 = 1;
 
 /// Pack ABI and API versions into a single u32: high 16 bits = ABI, low 16 bits = API.
+///
+/// This is the word an extension's [`ZQ_MODULE_ABI_SYMBOL`] function returns.
 pub const ZQ_VERSION_PACKED: u32 = ((ZQ_ABI_VERSION as u32) << 16) | (ZQ_API_VERSION as u32);
+
+// ── module entry symbols (host ↔ extension contract) ──
+//
+// `#[zq_module]` generates both. A hand-written extension must export both as
+// `#[unsafe(no_mangle)]` items under exactly these names.
+
+/// Name of the module entry point.
+///
+/// The symbol is a [`ZqModuleRegisterFn`]: the host calls it — only after
+/// probing [`ZQ_MODULE_ABI_SYMBOL`] — with the `ZqApi` table, that table's byte
+/// size and the dylib path, and receives the extension's [`ZqModuleInfo`].
+pub const ZQ_MODULE_REGISTER_SYMBOL: &str = "zq_module_register";
+
+/// Name of the ABI marker.
+///
+/// The symbol is an `unsafe extern "C" fn() -> u32` returning
+/// [`ZQ_VERSION_PACKED`]. It is the **single** version declaration: the host
+/// probes it before calling [`ZQ_MODULE_REGISTER_SYMBOL`], so an extension
+/// built against an ABI outside the host's window — or one predating this
+/// marker — is refused without its entry point ever running. `ZqModuleInfo`
+/// itself carries no version, so the two can never disagree.
+pub const ZQ_MODULE_ABI_SYMBOL: &str = "zq_module_abi";
 
 /// ABI version from a packed version word (high 16 bits).
 ///
-/// Takes the raw `u32` rather than `&ZqModuleInfo` on purpose: the host decodes
-/// it straight out of the descriptor pointer, before the layout is trusted
-/// enough to form a reference to the whole struct.
+/// The word is what [`ZQ_MODULE_ABI_SYMBOL`] returns; it is the extension's
+/// declaration of the ABI it was built against.
 pub const fn packed_abi_version(version: u32) -> u16 {
     (version >> 16) as u16
 }
@@ -760,7 +783,12 @@ unsafe impl Sync for ZqClassDef {}
 // Module registration info
 // ──────────────────────────────────────
 
-/// Signature of the `zq_module_register` entry point every extension exports.
+/// Signature of the [`ZQ_MODULE_REGISTER_SYMBOL`] entry point every extension
+/// exports.
+///
+/// The host calls this only after probing [`ZQ_MODULE_ABI_SYMBOL`] and finding
+/// an ABI/API inside its accepted window, so an extension built against an
+/// incompatible (or pre-marker) ABI is refused before this function runs.
 ///
 /// `api` is the host's table and `api_size` its byte size as built by the host.
 /// The extension compares `api_size` with its own `size_of::<ZqApi>()` before
@@ -783,19 +811,15 @@ pub type ZqModuleRegisterFn = unsafe extern "C" fn(
 /// dylib and is filled once. The host only reads it, after the entry point
 /// returns, and keeps the pointers for the process lifetime.
 ///
-/// `version` is deliberately the **first** field: the host reads it through a
-/// raw `*const u32` and gates on it before ever forming a `&ZqModuleInfo` — a
-/// reference to this type requires the whole struct, which an extension built
-/// against an older ABI may not have.
+/// The descriptor carries **no version of its own**: the ABI/API it was built
+/// against is declared once, by the [`ZQ_MODULE_ABI_SYMBOL`] marker the host
+/// probes *before* calling the entry point. The host decodes this layout
+/// according to that declaration, so the two can never disagree.
 ///
 /// Layout changes here affect `ZQ_ABI_VERSION`.
 #[repr(C)]
 #[derive(Default)]
 pub struct ZqModuleInfo {
-    /// Packed version: high 16 bits = ABI version, low 16 bits = API version.
-    /// Use `ZQ_VERSION_PACKED` to build, `abi_version()` / `api_version()` to read.
-    pub version: u32,
-
     /// Module name (purely decorative; host identity is determined by dylib URL).
     ///
     /// Non-owning pointer to a NUL-terminated C string (`CStr`). The provider
@@ -837,21 +861,7 @@ pub struct ZqModuleInfo {
 unsafe impl Send for ZqModuleInfo {}
 unsafe impl Sync for ZqModuleInfo {}
 
-// The host probes `version` through a raw `*const u32` before it can trust the
-// rest of the layout, so this field must stay first.
-const _: () = assert!(std::mem::offset_of!(ZqModuleInfo, version) == 0);
-
 impl ZqModuleInfo {
-    /// ABI version from packed `version` field (high 16 bits).
-    pub const fn abi_version(&self) -> u16 {
-        packed_abi_version(self.version)
-    }
-
-    /// API version from packed `version` field (low 16 bits).
-    pub const fn api_version(&self) -> u16 {
-        packed_api_version(self.version)
-    }
-
     pub fn exports(&self) -> &[ZqFieldDef] {
         if self.exports.is_null() {
             &[]

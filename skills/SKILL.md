@@ -124,12 +124,15 @@ cargo build          # debug while developing; `--release` when you ship
 
 Everything past the build is the **host's** territory - how it locates the
 library, what the import specifier looks like, whether the mapping outlives the
-call. The ABI guarantees only this: the host `dlopen`s the file, finds
+call. The ABI guarantees only this: the host `dlopen`s the file, probes the
+`zq_module_abi` marker (the packed ABI/API version, so an extension built
+against an unsupported ABI is refused before its entry runs), finds
 `zq_module_register`, and hands it a `ZqApi` table plus the dylib path.
-`#[zq_module]` templates that whole entry point - ABI handshake, `ZqModuleInfo`
-descriptor, `module_path()` - so you write none of it. For the mechanics, read
-the macro's generated code. Use the host that ships with your target engine (the
-zuqe engine's `zjs` example is one) and follow its docs for the loading rules.
+`#[zq_module]` templates that whole entry point - the marker, ABI handshake,
+`ZqModuleInfo` descriptor, `module_path()` - so you write none of it. For the
+mechanics, read the macro's generated code. Use the host that ships with your
+target engine (the zuqe engine's `zjs` example is one) and follow its docs for
+the loading rules.
 
 - **Develop in debug.** A debug host turns a memory bug into an assertion instead
   of silent corruption; ship a release build once it is clean.
