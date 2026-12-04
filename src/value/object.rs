@@ -309,6 +309,34 @@ impl<'cx> ZqValue<'cx> {
         })
     }
 
+    /// This object's own enumerable string-keyed properties as `(key, value)`
+    /// pairs, in property order: `Object.entries`, as a host-side convenience.
+    ///
+    /// A convenience over [`own_property_names`][Self::own_property_names] plus
+    /// [`get_property_str`][Self::get_property_str]: the loop is host-side, so
+    /// there is no FFI entry for it and no ABI change. Reading a value that
+    /// throws (a getter that raises) propagates the error, exactly as the two
+    /// calls it is made of would.
+    ///
+    /// Symbol keys are not included, which is `Object.entries`' own rule: every
+    /// key here is a `String`, so a caller never has to branch on the key's
+    /// kind.
+    pub fn own_property_entries(
+        &self,
+        ctx: ZqCtx<'cx>,
+    ) -> Result<Vec<(String, ZqValue<'cx>)>, ZqError> {
+        let names = self.own_property_names(ctx, false)?;
+        let length = names.length(ctx)?;
+        let mut entries = Vec::with_capacity(length);
+        for index in 0..length {
+            let key = names.get_index(ctx, index as u32)?;
+            let text = key.string_read_utf8(ctx)?;
+            let value = self.get_property_str(ctx, &text)?;
+            entries.push((text, value));
+        }
+        Ok(entries)
+    }
+
     /// Get the array-like `length` (`LengthOfArrayLike`).
     pub fn length(&self, ctx: ZqCtx<'cx>) -> Result<usize, ZqError> {
         let api = ZqApi::singleton();
