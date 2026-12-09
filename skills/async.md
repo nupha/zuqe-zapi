@@ -1,31 +1,30 @@
 # Writing Async Code with zapi
 
-This guide covers how to run work off the JS thread, deliver results/data back,
-and wake the engine so Promises, jobs, and async iterators actually make
-progress.
-
-Real references (read these before inventing a new shape):
-- `~/workspace/demo_llm/aike-audio/src/lib.rs` (`on_thread`-style one-shot: result slot + worker thread + `promise_from_result_slot`)
-- `~/workspace/demo_llm/aike-audio/src/stream.rs` (file feed -> async iterator, custom queue + `ZqWaker::notify`)
-- `~/workspace/demo_llm/aike-audio/src/mic.rs` + `~/workspace/demo_llm/aike-audio/src/device_job.rs` (device messages -> `wake_channel` + `add_job` callback pump)
-- `aike-gui/src/session.rs` (`promise_with_job` polling a `ZqResultSlot`)
+This guide explains how to write asynchronous code with zapi: settle Promises,
+poll jobs, drive event-loop progress, and feed async iterators. It covers both
+same-JS-thread async flows (Promise settlement, job/microtask-style polling,
+state machines) and background/cross-thread work that delivers results or data
+back to the JS thread.
 
 ## Mental model
 
-zapi splits work into two planes:
+zapi async code has two planes:
 
-- **Data/decision plane (your code):** produce Rust data on a worker thread;
-  decide readiness on the JS thread (`AsyncIterResult::Value/Done/Wait`,
-  `ZqJobStep::Pending/resolve/reject`, `ZqPoll::Again/AgainNoHold/Done`).
+- **Data/decision plane (your code):** produce or observe Rust data (on the JS
+  thread or on a worker thread), then decide readiness on the JS thread
+  (`AsyncIterResult::Value/Done/Wait`, `ZqJobStep::Pending/resolve/reject`,
+  `ZqPoll::Again/AgainNoHold/Done`).
 - **Wake/activation plane (engine):** the JS event loop parks when idle. It only
-  polls again after a wake. Returning `Wait`/`Again` does **not** wake the loop.
+  polls again after a wake. Returning `Wait`/`Again`/`Pending` does **not** wake
+  the loop.
 
 Hard rules:
 - `ZqCtx`/`ZqValue` are JS-thread-only and not `Send`. Never move them across
   threads and never store `ZqCtx`.
-- Move only owned Rust/`Send` data across threads. Convert to JS values on the JS
-  thread (`convert` closure / job poll / iterator `next`).
-- Every cross-thread "state became ready" transition must wake the loop.
+- Move only owned Rust/`Send` data across threads. Convert Rust data to JS
+  values on the JS thread (`convert` closure / job poll / iterator `next`).
+- Every "state became ready" transition that may be observed by a parked loop
+  must wake the loop (cross-thread producers especially).
 - JS handles used later must be rooted: pass as `roots` to
   `promise_*`/`add_job`, or keep them in GC-traced runtime state/payload.
 
@@ -33,11 +32,11 @@ Hard rules:
 
 | You need | Use | Wake/settle behavior | Typical case |
 | --- | --- | --- | --- |
-| One background computation -> one Promise | `new_result_slot` + worker `commit` + `promise_from_result_slot` | `commit()` wakes; engine settles Promise; last-handle drop without commit wakes and abandons | read/decode file off JS thread (`aike-audio` one-shot) |
+| One background computation -> one Promise | `new_result_slot` + worker `commit` + `promise_from_result_slot` | `commit()` wakes; engine settles Promise; last-handle drop without commit wakes and abandons | blocking file decode / CPU work that must not block JS |
 | One Rust `Future` -> one Promise | `promise_fut(keep_alive, fut, spawn, roots, convert)` | executor runs future; result is delivered through slot/wake path; `convert` on JS thread | async runtime / network call |
-| Poll an external readiness source as a Promise | `promise_with_job(keep_alive, roots, poll)` | engine polls `ZqJobStep`; your producer must wake when it commits to the observed slot/state | GUI/session completion slot (`aike-gui`) |
-| Producer thread pushes messages, JS drains callbacks | `wake_channel`/`wake_sync_channel` + `add_job` | sender wakes on `send()` and `Drop`; job drains with `try_recv()` and returns `Again`/`AgainNoHold` | microphone/audio error callback pump (`aike-audio` mic) |
-| Producer feeds a custom queue, JS pulls as `for await` | `waker()` + `ZqWaker::notify` + `new_async_iterator` | `notify()` mutates+wakens; iterator returns `Wait` when empty and is polled after wake | file/streaming feed (`aike-audio` `AudioStream`) |
+| Poll an external readiness source as a Promise | `promise_with_job(keep_alive, roots, poll)` | engine polls `ZqJobStep`; your producer must wake when it commits to the observed slot/state | "wait until ready/closed" state machine |
+| Producer pushes messages, JS drains callbacks | `wake_channel`/`wake_sync_channel` + `add_job` | sender wakes on `send()` and `Drop`; job drains with `try_recv()` and returns `Again`/`AgainNoHold` | device/audio/event callback pump |
+| Producer feeds a custom queue, JS pulls as `for await` | `waker()` + `ZqWaker::notify` + `new_async_iterator` | `notify()` mutates+wakes; iterator returns `Wait` when empty and is polled after wake | file/stream feed, pull-based async iterator |
 | Custom queue but need raw handle control | `wake_handle().share()` (`Arc<ZqWakeHandle>`) | call `wake()` after mutation; you own queue discipline | specialized multi-producer queue |
 | Idle listener should not keep process alive | job returns `ZqPoll::AgainNoHold` | loop can exit when only this job is pending | event subscription |
 | In-flight work must keep process alive | `ZqPromiseKeepAlive::Always` / `ZqPoll::Again` | prevents premature exit while work is pending | active request/worker reply |
@@ -142,8 +141,9 @@ ctx.promise_with_job(ZqPromiseKeepAlive::Always, &[], move |cx| match slot.try_t
 
 ## Pattern 4: message stream to JS callbacks (`wake_channel` + `add_job`)
 
-`aike-audio` mic uses this: audio thread produces blocks, a wake-aware channel
-carries messages, a `ZqJob` drains and calls JS callbacks on the JS thread.
+Use this when a producer pushes messages and JS should react by callback. A
+wake-aware channel carries messages; a `ZqJob` drains and calls JS callbacks on
+the JS thread.
 
 ```rust
 enum Msg { Audio(Vec<f32>), Error(String) }
@@ -204,9 +204,9 @@ std::thread::spawn(move || {
 cx.new_async_iterator(FeedIter { queue })
 ```
 
-Why this shape (from `aike-audio/src/stream.rs`): the queue owns data; `notify()`
-binds mutation and wake so they cannot be split; `Wait` is non-blocking; terminal
-transitions (`finish/fail/stop`) also wake; `ZqWaker` drop wakes as a safety net.
+Why this shape: the queue owns data; `notify()` binds mutation and wake so they
+cannot be split; `Wait` is non-blocking; terminal transitions (`finish/fail/stop`)
+also wake; `ZqWaker` drop wakes as a safety net.
 
 ## Wake/activation checklist
 

@@ -647,25 +647,29 @@ Ok(obj)
 
 ### 4.3 Async code (data submit, wake, communication)
 
-Async work in zapi has one core contract: **background code may produce Rust data,
-but only the JS thread touches JS values; and any parked JS wait must be woken
-when state becomes ready**.
+"Async" here means JavaScript async semantics, not only background threads. It
+includes Promises (resolve/reject), event-loop jobs, microtasks, generators/async
+iterators (`for await`), timers, polling/waiting state machines, and
+callback-driven streams. Some flows complete on the JS thread; others wait for
+I/O, an executor, or another thread.
 
-Use the dedicated guide for full patterns, case studies, and facility selection:
+The contract is the same in all cases: **produce Rust data, convert/settle on the
+JS thread, and if the engine may be parked, wake it when state becomes ready**.
 
-- [async.md](./async.md) — how to write async zapi code (result slot
-  one-shot, `promise_fut`, `promise_with_job`, `wake_channel + add_job`,
-  async-iterator feed + `ZqWaker`), wake rules, and pitfalls.
+Use the dedicated guide for patterns, case studies, and facility selection:
+
+- [async.md](./async.md) — Promise/slot, `promise_fut`, `promise_with_job`,
+  `wake_channel + add_job`, async-iterator feed + `ZqWaker`, wake rules, pitfalls.
 
 Quick selection:
-- One background result -> Promise: `new_result_slot()` + worker `commit()` + `promise_from_result_slot()`.
+- One result -> Promise: `new_result_slot()` + `commit()` + `promise_from_result_slot()` (worker thread only when work must leave JS thread).
 - Rust `Future` -> Promise: `promise_fut()` (`set_default_executor` once per runtime).
-- Promise driven by polling: `promise_with_job()` returning `ZqJobStep`.
+- Promise driven by polling/state machine: `promise_with_job()` returning `ZqJobStep`.
 - Push messages to JS callbacks: `wake_channel()`/`wake_sync_channel()` + `add_job()`; drain with `try_recv()`.
 - JS pulls a stream (`for await`): `new_async_iterator()`; if fed from another thread, `cx.waker()` + `notify(|| mutate)` on every push/finish/fail/stop.
 
-Wake rule of thumb: `Wait`/`Again` is not a wake. `commit()`, wake-channel send/drop,
-and `ZqWaker::notify()/wake()` are wakes.
+Wake rule of thumb: `Wait`/`Again`/`Pending` is not a wake. `commit()`,
+wake-channel send/drop, and `ZqWaker::notify()/wake()` are wakes.
 
 ### 4.7 Properties, accessors, and callbacks
 
