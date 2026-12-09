@@ -27,7 +27,10 @@ pub use {
     call_info::ZqCallInfo,
     channel::{ZqChannelPoll, ZqWakeSender, ZqWakeSyncSender},
     class::Class,
-    ctx::{ZqCtx, ZqExecutor, ZqJob, ZqPoll, ZqPromiseCapability, ZqRuntimeState, ZqWakeHandle},
+    ctx::{
+        ZqCtx, ZqExecutor, ZqJob, ZqJobStep, ZqPoll, ZqPromiseKeepAlive, ZqResultSlot,
+        ZqRuntimeState, ZqSlotTake, ZqWakeHandle,
+    },
     error::{ZqError, ZqErrorType},
     ffi::{ZqApi, ZqFieldDef, ZqRawCtx, ZqRawValue, ZqRuntime},
     gc::{ZqGcTrace, ZqGcTraceCtx},

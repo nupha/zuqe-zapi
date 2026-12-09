@@ -11,7 +11,7 @@ use std::ffi::{c_char, c_void};
 /// `ZqCallInfoS`, `ZqPromiseCapabilityS`, `ZqPropertyDescriptorS`,
 /// `ZqWakeHandleS`, `ZqGcTraceCtxS`, `ZqRuntime`, `ZqRawCtxS`, and the
 /// `ZqBodyFn` / `ZqWorkFn` / `ZqConvertFn` / `ZqFieldValueFn` / `ZqGcTraceFn` /
-/// `ZqJobRunFn` / `ZqJobTraceFn` / `ZqDropFn` / `ZqAsyncIterFetchFn` /
+/// `ZqJobRunFn` / `ZqDropFn` / `ZqAsyncIterFetchFn` /
 /// `ZqAsyncIterReturnFn` / `ZqModuleRegisterFn` signatures.
 pub const ZQ_ABI_VERSION: u16 = 4;
 
@@ -353,6 +353,36 @@ pub struct ZqPropertyDescriptorS {
 #[repr(C)]
 pub struct ZqWakeHandleS([u8; 0]);
 
+/// Opaque one-shot result slot (engine-owned, refcounted handle).
+///
+/// Created by `ZqApi::result_slot_new`, cloned with `result_slot_clone`,
+/// committed with `result_slot_commit` (thread-safe; wakes parked loop),
+/// and released with `result_slot_drop`.
+///
+/// Layout changes here affect `ZQ_ABI_VERSION`.
+#[repr(C)]
+pub struct ZqResultSlotS([u8; 0]);
+
+/// `PromiseKeepAlive` for Promise-creation FFI: keep the loop alive while waiting.
+pub const ZQ_PROMISE_KEEPALIVE_ALWAYS: i32 = 0;
+/// `PromiseKeepAlive` for Promise-creation FFI: keep alive only while observed.
+pub const ZQ_PROMISE_KEEPALIVE_WHILE_OBSERVED: i32 = 1;
+
+/// `result_slot_take` outcome: empty, at least one committer handle is alive.
+pub const ZQ_SLOT_EMPTY: i32 = 0;
+/// `result_slot_take` outcome: a payload was taken (see `*out_payload`).
+pub const ZQ_SLOT_VALUE: i32 = 1;
+/// `result_slot_take` outcome: empty and every committer handle is gone — the
+/// value can never arrive, so a waiting consumer must stop.
+pub const ZQ_SLOT_ABANDONED: i32 = -1;
+
+/// `create_promise_with_job` poll result: the value is in `*out_value`; resolve.
+pub const ZQ_JOB_RESOLVE: i32 = 0;
+/// `create_promise_with_job` poll result: nothing yet; poll again next tick.
+pub const ZQ_JOB_PENDING: i32 = 1;
+/// `create_promise_with_job` poll result: `*out_value` is the rejection reason.
+pub const ZQ_JOB_REJECT: i32 = 2;
+
 /// GC trace context — an opaque FFI handle for calling `gc_mark`.
 ///
 /// When the host invokes a trace callback, the first argument (`*mut ZqGcTraceCtxS`)
@@ -387,6 +417,28 @@ pub type ZqWorkFn = unsafe extern "C" fn(work_data: *mut c_void) -> *mut c_void;
 /// Signature changes here affect `ZQ_ABI_VERSION`.
 pub type ZqConvertFn = unsafe extern "C" fn(env: ZqRawCtx, result: *mut c_void) -> ZqRawValue;
 
+/// Convert callback of `create_promise_with_result`: turns one committed slot
+/// payload into a JS value on the JS thread.
+///
+/// Claims ownership of `payload` (the slot hands it over exactly once); returns
+/// the JS handle, or the exception sentinel after throwing.
+///
+/// Signature changes here affect `ZQ_ABI_VERSION`.
+pub type ZqPromiseConvertFn = unsafe extern "C" fn(
+    env: ZqRawCtx,
+    convert_data: *mut c_void,
+    payload: *mut c_void,
+) -> ZqRawValue;
+
+/// Poll callback of `create_promise_with_job`: reports one tick's outcome.
+///
+/// Writes the settled value (or rejection reason) into `*out` and returns one of
+/// the `ZQ_JOB_*` constants.
+///
+/// Signature changes here affect `ZQ_ABI_VERSION`.
+pub type ZqPromisePollFn =
+    unsafe extern "C" fn(env: ZqRawCtx, poll_data: *mut c_void, out: *mut ZqRawValue) -> i32;
+
 /// `ZqFieldDef::value_fn` signature: builds a JS value with env and writes the
 /// raw handle into `*out`. Returns 0 on success, non-zero on failure. Only used
 /// with `ZQ_FIELD_VALUE`.
@@ -409,10 +461,6 @@ pub type ZqGcTraceFn = unsafe extern "C" fn(gcx: *mut ZqGcTraceCtxS, target: *mu
 ///
 /// Signature changes here affect `ZQ_ABI_VERSION`.
 pub type ZqJobRunFn = unsafe extern "C" fn(data: *mut c_void, env: ZqRawCtx) -> i32;
-/// Optional GC trace for JS values held inside `data`.
-///
-/// Signature changes here affect `ZQ_ABI_VERSION`.
-pub type ZqJobTraceFn = unsafe extern "C" fn(data: *mut c_void, gcx: *mut ZqGcTraceCtxS);
 /// Generic disposer for an extension-owned opaque pointer.
 ///
 /// Every host API that takes ownership of extension data requires one of these,
@@ -962,14 +1010,26 @@ pub struct ZqApi {
     /// The host owns `opaque` and calls `drop_fn(opaque)` exactly once when the job
     /// leaves the queue — whether it ran to completion or was discarded (queue
     /// torn down at runtime teardown, error, interrupt). After `drop_fn` fires,
-    /// neither `run_fn` nor `trace_fn` is called for that `opaque` again.
+    /// `run_fn` is never called for that `opaque` again.
+    ///
+    /// `roots`/`roots_len` are the JS values the job keeps alive. The engine
+    /// **copies them into the job** and marks them on every collection until
+    /// the job leaves the queue, so an extension never writes a GC trace for a
+    /// job's handles and never has to keep them reachable itself. Pass a null
+    /// `roots` (or `roots_len == 0`) when the job holds none.
+    ///
+    /// The array is borrowed only for the duration of this call.
+    ///
+    /// Argument order follows the `create_promise_*` rule: `env`, the callbacks,
+    /// the lifetime hooks, then the borrowed `roots` array last.
     /// Returns 0 on success, <0 on error.
     pub add_job: unsafe extern "C" fn(
         env: ZqRawCtx,
         run_fn: ZqJobRunFn,
-        trace_fn: Option<ZqJobTraceFn>,
         drop_fn: ZqDropFn,
         opaque: *mut c_void,
+        roots: *const ZqRawValue,
+        roots_len: usize,
     ) -> i32,
 
     // ── event-loop wake (cross-thread) ──
@@ -1525,4 +1585,108 @@ pub struct ZqApi {
         dst_len: usize,
         offset: usize,
     ) -> i64,
+
+    // ── promise result slot (single source of truth for async settle/liveness) ──
+    /// Create a one-shot result slot bound to this context's event loop.
+    /// Host-specific. The slot is refcounted: `result_slot_clone` increments,
+    /// `result_slot_drop` decrements and (when last committer drops without a
+    /// commit) wakes the parked loop so the waiting Promise can observe it.
+    pub result_slot_new: unsafe extern "C" fn(env: ZqRawCtx) -> *mut ZqResultSlotS,
+
+    /// Clone a result slot handle (increments refcount). Returns a new handle.
+    pub result_slot_clone: unsafe extern "C" fn(slot: *mut ZqResultSlotS) -> *mut ZqResultSlotS,
+
+    /// Commit a payload into the slot (thread-safe). Wakes the parked loop.
+    /// `drop_payload` frees `payload` if the value is never consumed by the
+    /// Promise convert callback (e.g. runtime torn down); it may be null.
+    /// Ownership of `payload` transfers to the slot only on success: on `-1`
+    /// the caller still owns it and must free it (no drop hook runs).
+    /// Returns 0 on success, -1 if the slot is null/already committed.
+    pub result_slot_commit: unsafe extern "C" fn(
+        slot: *mut ZqResultSlotS,
+        payload: *mut c_void,
+        drop_payload: Option<ZqDropFn>,
+    ) -> i32,
+
+    /// Release a slot handle. Must be called exactly once per `result_slot_new`
+    /// / `result_slot_clone`. If this was the last committer and no value was
+    /// committed, the engine wakes the parked loop so the Promise job can clean up.
+    pub result_slot_drop: unsafe extern "C" fn(slot: *mut ZqResultSlotS),
+
+    /// Take a committed payload for a consumer that drives the slot itself
+    /// (an async iterator re-polled by the loop, rather than a Promise job).
+    ///
+    /// On `ZQ_SLOT_VALUE` the payload's ownership moves to the caller, which
+    /// must free it — the slot's drop hook is **not** run. On
+    /// `ZQ_SLOT_ABANDONED` every committer handle is gone, so nothing can ever
+    /// arrive: the consumer must stop instead of polling forever.
+    /// Returns one of `ZQ_SLOT_*`.
+    pub result_slot_take:
+        unsafe extern "C" fn(slot: *mut ZqResultSlotS, out: *mut *mut c_void) -> i32,
+
+    /// Create a pending Promise driven by an engine-managed polling job.
+    ///
+    /// This is the whole "job + Promise" unit: the extension never creates a
+    /// capability, never calls a resolve/reject function, and never queues a
+    /// job itself. Each tick the engine calls `poll(poll_data)` on the JS
+    /// thread, which must return `ZQ_JOB_RESOLVE` / `ZQ_JOB_PENDING` /
+    /// `ZQ_JOB_REJECT` (see those constants). A negative return is treated as
+    /// `ZQ_JOB_REJECT` with the pending exception.
+    ///
+    /// Because the engine owns the unit, a job that fails in any way still
+    /// settles its Promise: an extension cannot leave it pending by returning
+    /// an unexpected code.
+    ///
+    /// `drop_poll_data` frees the extension's poll state exactly once when the
+    /// job ends (resolved, rejected, or cancelled at teardown).
+    ///
+    /// Argument order follows the `create_promise_*` rule documented on
+    /// [`ZqApi::create_promise_with_result`].
+    ///
+    /// Returns the Promise value, or the exception sentinel on error.
+    pub create_promise_with_job: unsafe extern "C" fn(
+        env: ZqRawCtx,
+        keep_alive: i32,
+        poll: ZqPromisePollFn,
+        drop_poll_data: ZqDropFn,
+        poll_data: *mut c_void,
+        roots: *const ZqRawValue,
+        roots_len: usize,
+    ) -> ZqRawValue,
+
+    /// Create a pending Promise whose value arrives once, through a result slot.
+    ///
+    /// This is the single source of truth for slot-driven settlement and
+    /// liveness: the engine owns the polling job, keep-alive semantics, and
+    /// "every committer vanished" handling. When a payload is committed,
+    /// `convert(env, convert_data, payload)` runs on the JS thread and returns
+    /// a JS value (or the exception sentinel after throwing).
+    /// `drop_convert_data` frees `convert_data` when the job ends.
+    ///
+    /// **Argument order rule for every `create_promise_*` entry**:
+    ///
+    /// 1. `env`
+    /// 2. `keep_alive` — the liveness policy, always second
+    /// 3. the **source** the value comes from (`slot`, `poll`, …)
+    /// 4. the **convert** callback, when the source yields a Rust payload
+    /// 5. **lifetime hooks**: each `drop_*` fn followed by its `*_data`
+    /// 6. `roots` / `roots_len` — borrowed GC roots, always last
+    ///
+    /// `roots` are **borrowed for the duration of this call only**: the host
+    /// copies them into its own storage before returning, so the caller keeps
+    /// ownership of the buffer and may free it immediately. Pass a null `roots`
+    /// for none. The handles name GC-managed values, so the engine marks them
+    /// on every collection for as long as the job lives.
+    ///
+    /// Returns the Promise value, or the exception sentinel on error.
+    pub create_promise_with_result: unsafe extern "C" fn(
+        env: ZqRawCtx,
+        keep_alive: i32,
+        slot: *mut ZqResultSlotS,
+        convert: ZqPromiseConvertFn,
+        drop_convert_data: ZqDropFn,
+        convert_data: *mut c_void,
+        roots: *const ZqRawValue,
+        roots_len: usize,
+    ) -> ZqRawValue,
 }

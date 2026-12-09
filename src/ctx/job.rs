@@ -4,8 +4,8 @@
 use std::ffi::c_void;
 
 use crate::{
-    ZqCtx, ZqGcTrace, ZqGcTraceCtx,
-    ffi::{ZqApi, ZqGcTraceCtxS, ZqRawCtx},
+    ZqCtx,
+    ffi::{ZqApi, ZqRawCtx, ZqRawValue},
 };
 
 impl<'cx> ZqCtx<'cx> {
@@ -16,42 +16,38 @@ impl<'cx> ZqCtx<'cx> {
     /// Return [`ZqPoll::AgainNoHold`] for fire-and-forget jobs that must not
     /// keep the process alive.
     ///
-    /// The payload may hold GC-managed JS values: [`ZqGcTrace::trace`] marks
-    /// them every GC cycle. Implement `ZqJob` (empty `trace` when the payload
-    /// holds no JS values). The payload is dropped once the job leaves the
+    /// The payload is dropped once the job leaves the
     /// queue — after [`ZqPoll::Done`], or when the runtime cancels it (queue
     /// torn down at teardown / interrupt) without a normal completion. The
     /// queue owns the payload in both cases, so the host always frees it.
-    pub fn add_job<T: ZqJob + 'static>(&self, job: T) {
+    ///
+    /// `roots` are the JS values the job keeps alive. The engine copies them
+    /// into the job and marks them on every collection until the job leaves the
+    /// queue, so the extension neither writes a GC trace nor keeps them
+    /// reachable on its own. Pass `&[]` when the job holds none.
+    pub fn add_job<T: ZqJob + 'static>(&self, job: T, roots: &[ZqRawValue]) {
         let opaque = Box::into_raw(Box::new(job)).cast::<c_void>();
         unsafe {
             (ZqApi::singleton().add_job)(
                 self.raw,
                 traced_job_run::<T>,
-                Some(traced_job_trace::<T>),
                 traced_job_drop::<T>,
                 opaque,
+                roots.as_ptr(),
+                roots.len(),
             );
         }
     }
 
-    /// Shortcut for [`ZqCtx::add_job`] that wraps a plain polling closure into
-    /// a [`ZqJob`] with an empty GC trace — only for jobs that hold **no**
-    /// GC-managed JS values. Use [`ZqCtx::add_job`] directly for payloads that
-    /// need tracing.
+    /// Shortcut for [`ZqCtx::add_job`] over a plain polling closure.
     pub fn add_job_no_gc<F>(&self, job: F)
     where
         F: FnMut(ZqCtx<'_>) -> ZqPoll + 'static,
     {
-        /// Adapter turning a polling closure into a [`ZqJob`] (empty GC trace).
-        struct NoGcJob<F>(F);
+        /// Adapter turning a polling closure into a [`ZqJob`].
+        struct ClosureJob<F>(F);
 
-        impl<F> ZqGcTrace for NoGcJob<F> {
-            #[inline(always)]
-            fn trace(&self, _: &mut ZqGcTraceCtx) {}
-        }
-
-        impl<F> ZqJob for NoGcJob<F>
+        impl<F> ZqJob for ClosureJob<F>
         where
             F: FnMut(ZqCtx<'_>) -> ZqPoll + 'static,
         {
@@ -61,7 +57,7 @@ impl<'cx> ZqCtx<'cx> {
             }
         }
 
-        self.add_job(NoGcJob(job));
+        self.add_job(ClosureJob(job), &[]);
     }
 }
 
@@ -79,11 +75,17 @@ pub enum ZqPoll {
 
 /// An event-loop job payload, submitted via [`ZqCtx::add_job`].
 ///
-/// Implement [`ZqGcTrace::trace`] for every GC-managed JS value the payload
-/// holds (leave empty when it holds none); `run` polls once per event-loop
-/// tick until it returns [`ZqPoll::Done`].
-pub trait ZqJob: ZqGcTrace {
+/// `run` polls once per event-loop tick until it returns [`ZqPoll::Done`].
+///
+/// A job holds no GC knowledge: the JS values it uses are declared as `roots`
+/// when it is queued (see [`ZqCtx::add_job`]), and the engine keeps them alive
+/// for the job's whole lifetime.
+pub trait ZqJob {
     /// Poll once per event-loop tick.
+    ///
+    /// Returning [`ZqPoll::Done`] (or panicking) removes the job from the queue.
+    /// A Promise the job drove is settled by the engine machinery that owns it,
+    /// not by this trait.
     fn run(&mut self, ctx: ZqCtx<'_>) -> ZqPoll;
 }
 
@@ -105,11 +107,4 @@ unsafe extern "C" fn traced_job_run<T: ZqJob>(data: *mut c_void, raw_ctx: ZqRawC
 /// queue, whether it ran to completion or was cancelled by runtime teardown.
 unsafe extern "C" fn traced_job_drop<T: ZqJob>(data: *mut c_void) {
     drop(unsafe { Box::from_raw(data as *mut T) });
-}
-
-/// Trampoline: host calls this every GC cycle with the boxed job.
-unsafe extern "C" fn traced_job_trace<T: ZqJob>(data: *mut c_void, gcx: *mut ZqGcTraceCtxS) {
-    let job = unsafe { &*(data as *const T) };
-    let mut gcx = ZqGcTraceCtx::from(gcx);
-    job.trace(&mut gcx);
 }

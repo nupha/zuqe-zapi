@@ -8,7 +8,7 @@ mod wake;
 
 pub use {
     job::{ZqJob, ZqPoll},
-    promise::{ZqExecutor, ZqPromiseCapability},
+    promise::{ZqExecutor, ZqJobStep, ZqPromiseKeepAlive, ZqResultSlot, ZqSlotTake},
     state::ZqRuntimeState,
     wake::ZqWakeHandle,
 };

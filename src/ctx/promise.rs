@@ -10,9 +10,12 @@ use std::{
 };
 
 use crate::{
-    ZqError, ZqGcTraceCtx, ZqValue,
-    channel::ZqWakeSender,
-    ffi::{ZqApi, ZqGcTraceCtxS, ZqPromiseCapabilityS, ZqRawCtx, ZqRawValue},
+    ZqError, ZqValue,
+    ffi::{
+        ZQ_JOB_PENDING, ZQ_JOB_REJECT, ZQ_JOB_RESOLVE, ZQ_PROMISE_KEEPALIVE_ALWAYS,
+        ZQ_PROMISE_KEEPALIVE_WHILE_OBSERVED, ZQ_SLOT_ABANDONED, ZQ_SLOT_VALUE, ZqApi,
+        ZqPromiseCapabilityS, ZqRawCtx, ZqRawValue, ZqResultSlotS,
+    },
 };
 
 use super::ZqCtx;
@@ -23,6 +26,29 @@ use super::ZqCtx;
 /// caller-supplied; [`ZqCtx::set_default_executor`] lets an extension name its
 /// executor once (module init) instead of threading it through every call.
 pub type ZqExecutor = fn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>);
+
+/// Controls whether a waiting Promise keeps the event loop alive when it is not
+/// observed (`await` / `.then()`).
+///
+/// Mirrors the engine's `PromiseKeepAlive` (single source of truth for the
+/// actual semantics lives in the engine; this selects it over the ABI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZqPromiseKeepAlive {
+    /// Keep the event loop alive while waiting, even when not observed.
+    Always,
+    /// Keep the event loop alive only while observed; allow idle exit when unobserved.
+    WhileObserved,
+}
+
+impl ZqPromiseKeepAlive {
+    #[inline(always)]
+    const fn as_raw(self) -> i32 {
+        match self {
+            Self::Always => ZQ_PROMISE_KEEPALIVE_ALWAYS,
+            Self::WhileObserved => ZQ_PROMISE_KEEPALIVE_WHILE_OBSERVED,
+        }
+    }
+}
 
 /// Executors registered by [`set_default_executor`], keyed by [`ZqRuntime::id`].
 ///
@@ -102,10 +128,17 @@ impl<'cx> ZqCtx<'cx> {
 }
 
 /// A PromiseCapability Record (ECMA-262 §27.5.1.1): a pending Promise plus its
-/// `[[Resolve]]` / `[[Reject]]` functions. Settle the promise by calling
-/// `resolve` / `reject` (e.g. `cap.resolve.call(cx, ZqValue::undefined(), &[v])`).
+/// `[[Resolve]]` / `[[Reject]]` functions.
+///
+/// Crate-internal on purpose. An extension must never create a capability and
+/// settle it by hand: every Promise it hands to JS goes through an
+/// engine-owned constructor ([`ZqCtx::promise_threaded*`],
+/// [`ZqCtx::promise_fut*`], [`ZqCtx::promise_from_result_slot`],
+/// [`ZqCtx::promise_with_job`]), so settlement, liveness, and failure handling
+/// stay in the framework.
+#[deprecated]
 #[derive(Debug, Clone, Copy)]
-pub struct ZqPromiseCapability<'cx> {
+pub(crate) struct ZqPromiseCapability<'cx> {
     /// `[[Promise]]` — the newly created pending Promise.
     pub promise: ZqValue<'cx>,
     /// `[[Resolve]]` — call it to fulfill the promise.
@@ -115,9 +148,14 @@ pub struct ZqPromiseCapability<'cx> {
 }
 
 impl<'cx> ZqCtx<'cx> {
-    /// `NewPromiseCapability(%Promise%)`: create a pending Promise together with
-    /// its `[[Resolve]]` / `[[Reject]]` functions.
-    pub fn new_promise_capability(&self) -> Result<ZqPromiseCapability<'cx>, ZqError> {
+    /// `NewPromiseCapability(%Promise%)`: a pending Promise plus its resolving
+    /// functions.
+    ///
+    /// Crate-internal on purpose: handing these out would let an extension
+    /// settle a Promise by hand, which is the framework logic this crate keeps
+    /// in the engine.
+    #[deprecated]
+    pub(crate) fn new_promise_capability(&self) -> Result<ZqPromiseCapability<'cx>, ZqError> {
         let api = ZqApi::singleton();
         let mut cap = ZqPromiseCapabilityS {
             promise: 0,
@@ -136,333 +174,395 @@ impl<'cx> ZqCtx<'cx> {
         }
     }
 
-    /// Run `work` on a dedicated blocked thread, deliver its result to
-    /// `convert` (JS thread) and settle the returned Promise.
+    /// Run an async [`Future`] and settle the returned Promise with its result.
     ///
-    /// * `work` — the blocking/long computation; must not touch JS values.
-    /// * `convert` — runs on the JS thread; builds the JS value from the
-    ///   result. Return Err to reject the Promise. If it reported a JS
-    ///   exception (e.g. via `cx.throw_type(...)`), that exception becomes
-    ///   the rejection reason and is consumed; otherwise the Promise rejects
-    ///   with a generic "async work failed" reason.
+    /// One function for every shape; all the knobs are parameters:
     ///
-    /// Wake correctness: the worker pushes its result via a [`ZqWakeSender`]
-    /// (created by [`make_wake_channel`](Self::make_wake_channel)), so every
-    /// send wakes the parked event loop — no lost-wakeup. The polling job's
-    /// env is re-read from the current `cx` on **each tick** (never captured
-    /// across ticks), which avoids a dangling-context UB (a `ScopedContext` is
-    /// transient across `with_new_scope` ticks).
+    /// * `keep_alive` — liveness while waiting (see [`ZqPromiseKeepAlive`]).
+    /// * `spawn` — where the future runs. Pass an executor (`|fut| runtime.spawn(fut)`),
+    ///   or `None` to use the executor registered by
+    ///   [`set_default_executor`](Self::set_default_executor).
+    /// * `roots` — JS values `convert` uses on a later tick.
+    /// * `convert` — runs on the JS thread. `Err` rejects the Promise; if it
+    ///   reported a JS exception, that exception is the rejection reason.
     ///
-    /// If the work thread finishes without delivering (drop), the Promise
-    /// rejects with an internal error — forgetting to deliver cannot hang
-    /// the event loop.
-    ///
-    /// For async runtimes that own an executor (e.g. tokio), prefer
-    /// [`promise_fut`](Self::promise_fut), which runs the work on that executor
-    /// instead of spawning one OS thread per call.
-    pub fn promise_threaded<T, F, C>(&self, work: F, convert: C) -> Result<ZqValue<'cx>, ZqError>
-    where
-        T: Send + 'static,
-        F: FnOnce() -> T + Send + 'static,
-        C: for<'a> FnOnce(ZqCtx<'a>, T) -> Result<ZqValue<'a>, ZqError> + 'static,
-    {
-        self.settle_promise(
-            move |tx| {
-                std::thread::spawn(move || {
-                    let t = work();
-                    let _ = tx.send(t); // WakingSender wakes the parked loop automatically.
-                });
-            },
-            convert,
-        )
-    }
-
-    /// `promise_threaded` resolving to `undefined`.
-    pub fn promise_threaded_void<F>(&self, work: F) -> Result<ZqValue<'cx>, ZqError>
-    where
-        F: FnOnce() + Send + 'static,
-    {
-        self.promise_threaded(work, |_cx, ()| Ok(ZqValue::undefined()))
-    }
-
-    /// Run an async [`Future`] on the executor registered by
-    /// [`set_default_executor`](Self::set_default_executor) — no OS thread and
-    /// no executor argument. The common shape for async work.
-    ///
-    /// The work cannot fail; if `convert` reports a JS exception, that
-    /// exception rejects the Promise.
-    pub fn promise_fut<T, F, C>(&self, fut: F, convert: C) -> Result<ZqValue<'cx>, ZqError>
-    where
-        T: Send + 'static,
-        F: Future<Output = T> + Send + 'static,
-        C: for<'a> FnOnce(ZqCtx<'a>, T) -> Result<ZqValue<'a>, ZqError> + 'static,
-    {
-        self.promise_fut_on(fut, self.default_executor()?, convert)
-    }
-
-    /// Like [`promise_fut`](Self::promise_fut), but on a caller-supplied executor
-    /// via `spawn` — no OS thread is created per call, and the executor is named
-    /// per call rather than registered once. This keeps `zuqe-zapi`
-    /// runtime-agnostic: pass, for example, `|fut| { tokio_handle.spawn(fut); }`
-    /// to run the work on an existing tokio runtime.
-    ///
-    /// `spawn` receives an erased `Send` future and is expected to drive it to
-    /// completion. Completion is delivered to `convert` on the JS thread and
-    /// settles the returned Promise, exactly as in [`promise_threaded`](Self::promise_threaded).
-    ///
-    /// Reach for [`promise_fut`](Self::promise_fut) instead when the extension has
-    /// called `set_default_executor` — the argument is noise there.
-    pub fn promise_fut_on<T, F, S, C>(
+    /// The work may fail: an `Err` from the future rejects with this `Display`
+    /// rendering. Use `Output = Result<T, E>` when the work can fail, plain `T`
+    /// otherwise (wrap it as `Ok::<T, Infallible>`—`Infallible` implements
+    /// `Display`).
+    pub fn promise_fut<T, E, F, C>(
         &self,
+        keep_alive: ZqPromiseKeepAlive,
         fut: F,
-        spawn_fn: S,
-        convert_fn: C,
-    ) -> Result<ZqValue<'cx>, ZqError>
-    where
-        T: Send + 'static,
-        F: Future<Output = T> + Send + 'static,
-        S: FnOnce(Pin<Box<dyn Future<Output = ()> + Send + 'static>>),
-        C: for<'a> FnOnce(ZqCtx<'a>, T) -> Result<ZqValue<'a>, ZqError> + 'static,
-    {
-        self.settle_promise(
-            move |tx| {
-                spawn_fn(Box::pin(async move {
-                    let t = fut.await;
-                    let _ = tx.send(t); // WakingSender wakes the parked loop automatically.
-                }));
-            },
-            convert_fn,
-        )
-    }
-
-    /// Like [`promise_fut_on`](Self::promise_fut_on), but the work is an async
-    /// `Result<T, E>` and a failed result rejects the Promise with `E`'s
-    /// `Display` rendering.
-    ///
-    /// This is the type-safe spelling for the common async-IO shape. Pinning
-    /// `E` here avoids the inference collapse that plagues a bare
-    /// `Future<Output = Result<T, E>>` handed to `promise_fut_on` (where `E` never
-    /// appears in `convert`, so the compiler cannot deduce it).
-    ///
-    /// Rejection prefers a JS exception set by `convert` (via `cx.throw_*`);
-    /// otherwise it uses `E`. A dropped worker rejects with an internal error.
-    pub fn promise_fut_result_on<T, E, F, S, C>(
-        &self,
-        fut: F,
-        spawn_fn: S,
-        convert_fn: C,
+        spawn: Option<ZqExecutor>,
+        roots: &[ZqValue<'cx>],
+        convert: C,
     ) -> Result<ZqValue<'cx>, ZqError>
     where
         T: Send + 'static,
         E: std::fmt::Display + Send + 'static,
         F: Future<Output = Result<T, E>> + Send + 'static,
-        S: FnOnce(Pin<Box<dyn Future<Output = ()> + Send + 'static>>),
         C: for<'a> FnOnce(ZqCtx<'a>, T) -> Result<ZqValue<'a>, ZqError> + 'static,
     {
-        self.settle_promise(
-            move |tx| {
-                spawn_fn(Box::pin(async move {
-                    let t = fut.await;
-                    // Convert the error to a String before crossing back so the
-                    // job only ever carries `Result<T, String>`.
-                    let _ = tx.send(t.map_err(|e| e.to_string()));
-                }));
-            },
-            move |cx, r: Result<T, String>| match r {
-                Ok(v) => convert_fn(cx, v),
+        let spawn: ZqExecutor = match spawn {
+            Some(spawn) => spawn,
+            None => self.default_executor()?,
+        };
+        let slot = self.new_result_slot()?;
+        let producer = slot.clone();
+        spawn(Box::pin(async move {
+            let r = fut.await.map_err(|e| e.to_string());
+            let _ = producer.commit_box(r);
+        }));
+        self.promise_from_result_slot(slot, keep_alive, roots, move |cx, r: Result<T, String>| {
+            match r {
+                Ok(v) => convert(cx, v),
                 Err(e) => Err(cx.throw_internal(&e)),
-            },
-        )
+            }
+        })
     }
 
-    /// [`promise_fut_result_on`](Self::promise_fut_result_on) using the executor
-    /// registered by [`set_default_executor`](Self::set_default_executor)
-    /// instead of taking one per call.
+    /// Create a one-shot result slot bound to this context's event loop.
     ///
-    /// The error is pinned to `String` on purpose: a bare
-    /// `Future<Output = Result<T, E>>` leaves `E` unconstrained here (it never
-    /// appears in `convert_fn`), so a generic version could not infer its own
-    /// type argument. Reach for `promise_fut_result_on` when you need a typed
-    /// error.
-    pub fn promise_fut_result<T, F, C>(
+    /// This is the low-level building block behind the `promise_*` family. The
+    /// engine owns the Promise polling job / liveness / disconnect semantics
+    /// (single source of truth) once the slot is passed to
+    /// [`promise_from_result_slot`](Self::promise_from_result_slot).
+    pub fn new_result_slot<T: Send + 'static>(&self) -> Result<ZqResultSlot<T>, ZqError> {
+        let api = ZqApi::singleton();
+        let raw = unsafe { (api.result_slot_new)(self.raw) };
+        if raw.is_null() {
+            Err(ZqError)
+        } else {
+            Ok(ZqResultSlot {
+                raw,
+                _marker: std::marker::PhantomData,
+            })
+        }
+    }
+
+    /// Create a pending Promise driven by a result slot (single source of truth).
+    ///
+    /// Settlement, keep-alive, and "every committer vanished" handling are the
+    /// engine's (see `Promise::create_with_result_slot`).
+    ///
+    /// `roots` are JS values `convert` uses on a later tick — typically raw
+    /// handles captured from the call that created the Promise (a callback it
+    /// must invoke, say). Nothing else references them once that call returns,
+    /// so the engine marks them on every collection until the job ends. Pass
+    /// `&[]` when there are none.
+    pub fn promise_from_result_slot<T, C>(
         &self,
-        fut: F,
-        convert_fn: C,
+        slot: ZqResultSlot<T>,
+        keep_alive: ZqPromiseKeepAlive,
+        roots: &[ZqValue<'cx>],
+        convert: C,
     ) -> Result<ZqValue<'cx>, ZqError>
     where
         T: Send + 'static,
-        F: Future<Output = Result<T, String>> + Send + 'static,
-        C: for<'a> FnOnce(ZqCtx<'a>, T) -> Result<ZqValue<'a>, ZqError> + 'static,
-    {
-        self.promise_fut_result_on(fut, self.default_executor()?, convert_fn)
-    }
-
-    /// `promise_fut_result` resolving to `undefined`.
-    pub fn promise_fut_void<F>(&self, fut: F) -> Result<ZqValue<'cx>, ZqError>
-    where
-        F: Future<Output = Result<(), String>> + Send + 'static,
-    {
-        self.promise_fut_result(fut, |_cx, ()| Ok(ZqValue::undefined()))
-    }
-
-    /// `promise_fut_result` resolving to a JS string.
-    pub fn promise_fut_string<F>(&self, fut: F) -> Result<ZqValue<'cx>, ZqError>
-    where
-        F: Future<Output = Result<String, String>> + Send + 'static,
-    {
-        self.promise_fut_result(fut, |cx, s| ZqValue::new_string(cx, &s))
-    }
-
-    /// `promise_fut_result` resolving to a `serde_json::Value` built into a JS
-    /// value through `JSON.parse` (feature `serde_json_support`).
-    #[cfg(feature = "serde_json_support")]
-    pub fn promise_fut_json<F>(&self, fut: F) -> Result<ZqValue<'cx>, ZqError>
-    where
-        F: Future<Output = Result<serde_json::Value, String>> + Send + 'static,
-    {
-        self.promise_fut_result(fut, |cx, v| ZqValue::from_json(cx, &v))
-    }
-
-    /// Shared plumbing for every spawning method above: create the capability +
-    /// wake channel, hand the sender to `launch` (which starts the work), and
-    /// register the polling job that settles the Promise.
-    fn settle_promise<T, L, C>(&self, launch: L, convert: C) -> Result<ZqValue<'cx>, ZqError>
-    where
-        T: Send + 'static,
-        L: FnOnce(ZqWakeSender<T>),
         C: for<'a> FnOnce(ZqCtx<'a>, T) -> Result<ZqValue<'a>, ZqError> + 'static,
     {
         let api = ZqApi::singleton();
-
-        // NewPromiseCapability(%Promise%): the promise is rooted by the host
-        // while pending; the resolving functions are kept alive by `spawn_trace`
-        // (they are not reachable from the promise).
-        let cap = self.new_promise_capability()?;
-        let (tx, rx) = self.make_wake_channel::<T>();
-
-        let state = Box::new(PromiseState {
-            rx,
-            convert: Some(convert),
-            promise: cap.promise.raw(),
-            resolve: cap.resolve.raw(),
-            reject: cap.reject.raw(),
-        });
-        launch(tx);
-        let raw = Box::into_raw(state);
-        let r = unsafe {
-            (api.add_job)(
+        let data = Box::into_raw(Box::new(Some(convert)));
+        let raw = unsafe {
+            (api.create_promise_with_result)(
                 self.raw,
-                promise_run::<T, C>,
-                Some(promise_trace::<T, C>),
-                promise_drop::<T, C>,
-                raw.cast::<c_void>(),
+                keep_alive.as_raw(),
+                slot.raw,
+                slot_convert_trampoline::<T, C>,
+                slot_convert_drop::<T, C>,
+                data.cast::<c_void>(),
+                roots.as_ptr().cast::<ZqRawValue>(),
+                roots.len(),
             )
         };
-        if r < 0 {
-            // The host refused the job, so `promise_drop` will never run.
-            // Reclaim the boxed state here rather than leaking it and leaving
-            // the Promise pending forever.
-            drop(unsafe { Box::from_raw(raw) });
-            return Err(ZqError);
+        // The engine cloned the slot into its polling job, so this handle is
+        // spent either way. Releasing it is what lets the engine see the last
+        // committer disappear (`strong_count == 1`) and end a job nobody will
+        // ever commit to — leaking it would park the loop forever.
+        unsafe { (api.result_slot_drop)(slot.raw) };
+        std::mem::forget(slot);
+        ZqValue::from_raw_checked(raw)
+    }
+
+    /// Create a Promise driven by an **engine-managed** polling job.
+    ///
+    /// This is the unit an extension should reach for whenever it must settle a
+    /// Promise from a callback/poller. `poll` runs on the JS thread once per
+    /// event-loop tick and returns [`ZqJobStep`]; the engine owns the Promise,
+    /// its resolving functions, the job queue entry, keep-alive, and the "job
+    /// vanished" handling. An extension never sees a capability, a resolving
+    /// function, or a job handle — so it cannot strand a Promise.
+    ///
+    /// `roots` are JS values `poll` will use on a later tick (a callback it was
+    /// built from, say). Nothing else references them once the creating call
+    /// returns, so the engine marks them every GC cycle until the job ends.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let rx = /* Receiver<Result<T, E>> from the worker */;
+    /// ctx.promise_with_job(
+    ///     ZqPromiseKeepAlive::Always,
+    ///     Vec::new(),
+    ///     move |cx| match rx.try_recv() {
+    ///         Ok(Ok(v)) => ZqJobStep::Resolve(convert(cx, v)?),
+    ///         Ok(Err(e)) => ZqJobStep::Reject(ZqValue::new_string(cx, &e.to_string())?),
+    ///         Err(TryRecvError::Empty) => ZqJobStep::Pending,
+    ///         Err(TryRecvError::Disconnected) => {
+    ///             ZqJobStep::Reject(ZqValue::new_string(cx, "worker closed")?)
+    ///         }
+    ///     },
+    /// )
+    /// ```
+    pub fn promise_with_job<F>(
+        &self,
+        keep_alive: ZqPromiseKeepAlive,
+        roots: &[ZqValue<'cx>],
+        poll: F,
+    ) -> Result<ZqValue<'cx>, ZqError>
+    where
+        F: FnMut(ZqCtx<'_>) -> ZqJobStep + 'static,
+    {
+        let api = ZqApi::singleton();
+        let state = Box::into_raw(Box::new(ZapiJobState {
+            poll: Box::new(poll),
+        }));
+        // `ZqValue` is `repr(transparent)` over `ZqRawValue`, so the caller's
+        // slice is handed over as-is: no second allocation for the ABI call.
+        let raw = unsafe {
+            (api.create_promise_with_job)(
+                self.raw,
+                keep_alive.as_raw(),
+                job_poll_trampoline,
+                job_poll_drop,
+                state.cast::<c_void>(),
+                roots.as_ptr().cast::<ZqRawValue>(),
+                roots.len(),
+            )
+        };
+        ZqValue::from_raw_checked(raw)
+    }
+}
+
+/// What a [`ZqCtx::promise_with_job`] poll reports for one tick.
+///
+/// A step carries a raw handle, not a borrowed `ZqValue`: the poll closure gets
+/// a per-tick context whose values cannot outlive that tick, and the engine
+/// only reads the handle while it settles. Build a step with
+/// [`ZqJobStep::resolve`] / [`ZqJobStep::reject`] instead of naming the variant
+/// directly.
+pub enum ZqJobStep {
+    /// Settle the Promise with this value.
+    Resolve(ZqRawValue),
+    /// Nothing yet; poll again next tick.
+    Pending,
+    /// Reject the Promise with this value.
+    Reject(ZqRawValue),
+}
+
+impl ZqJobStep {
+    /// Fulfil the Promise with `v`.
+    #[inline(always)]
+    pub fn resolve(v: ZqValue<'_>) -> Self {
+        Self::Resolve(v.raw())
+    }
+
+    /// Reject the Promise with `v`.
+    #[inline(always)]
+    pub fn reject(v: ZqValue<'_>) -> Self {
+        Self::Reject(v.raw())
+    }
+}
+
+/// Type-erased poll closure held by the engine for the job's lifetime.
+struct ZapiJobState {
+    poll: Box<dyn FnMut(ZqCtx<'_>) -> ZqJobStep>,
+}
+
+unsafe extern "C" fn job_poll_trampoline(
+    env: ZqRawCtx,
+    poll_data: *mut c_void,
+    out: *mut ZqRawValue,
+) -> i32 {
+    let state = unsafe { &mut *(poll_data as *mut ZapiJobState) };
+    let cx = ZqCtx::from(env);
+    match (state.poll)(cx) {
+        ZqJobStep::Resolve(raw) => {
+            unsafe { *out = raw };
+            ZQ_JOB_RESOLVE
         }
-
-        Ok(cap.promise)
+        ZqJobStep::Pending => ZQ_JOB_PENDING,
+        ZqJobStep::Reject(raw) => {
+            unsafe { *out = raw };
+            ZQ_JOB_REJECT
+        }
     }
 }
 
-/// State for the promise polling job: the
-/// channel, the convert closure, and the capability's raw handles (so
-/// `spawn_trace` can keep the resolving functions alive while the job is
-/// pending).
-struct PromiseState<T, C> {
-    rx: std::sync::mpsc::Receiver<T>,
-    convert: Option<C>,
-    promise: ZqRawValue,
-    resolve: ZqRawValue,
-    reject: ZqRawValue,
+unsafe extern "C" fn job_poll_drop(poll_data: *mut c_void) {
+    if !poll_data.is_null() {
+        drop(unsafe { Box::from_raw(poll_data as *mut ZapiJobState) });
+    }
+}
+///
+/// Commit a value from any thread with [`commit_box`](Self::commit_box) (or
+/// `commit`/`try_commit` equivalents). Dropping the last handle without a
+/// commit wakes the parked loop so the engine-side Promise job can clean up
+/// (debug warning, no hang, no leak) — the engine is the single source of truth.
+pub struct ZqResultSlot<T: Send + 'static> {
+    raw: *mut ZqResultSlotS,
+    _marker: std::marker::PhantomData<T>,
 }
 
-impl<T, C> PromiseState<T, C> {
-    fn gc_trace(&self, ctx: ZqGcTraceCtx) {
-        let _ = ctx.mark(self.promise);
-        let _ = ctx.mark(self.resolve);
-        let _ = ctx.mark(self.reject);
+unsafe impl<T: Send + 'static> Send for ZqResultSlot<T> {}
+
+impl<T: Send + 'static> ZqResultSlot<T> {
+    /// Commit a value into the slot (thread-safe). Wakes the parked loop.
+    /// Consumes the handle, whether the commit succeeds or not.
+    /// Returns `Err(value)` if the slot was already committed.
+    /// Commit a value into the slot (thread-safe). Wakes the parked loop.
+    ///
+    /// Keeps the handle: use this when the same producer may commit more than
+    /// once (only the first commit is taken; later ones return `Err(value)`).
+    /// [`commit_box`](Self::commit_box) consumes the handle instead, which is
+    /// the right choice for a one-shot producer.
+    pub fn commit(&self, value: T) -> Result<(), T> {
+        let api = ZqApi::singleton();
+        let payload = Box::into_raw(Box::new(value));
+        let r = unsafe {
+            (api.result_slot_commit)(
+                self.raw,
+                payload.cast::<c_void>(),
+                Some(slot_payload_drop::<T>),
+            )
+        };
+        if r == 0 {
+            Ok(())
+        } else {
+            // The slot refused it (already committed) and did not take
+            // ownership, so the box is still ours.
+            Err(*unsafe { Box::from_raw(payload) })
+        }
+    }
+
+    pub fn commit_box(self, value: T) -> Result<(), T> {
+        let api = ZqApi::singleton();
+        let payload = Box::into_raw(Box::new(value));
+        let r = unsafe {
+            (api.result_slot_commit)(
+                self.raw,
+                payload.cast::<c_void>(),
+                Some(slot_payload_drop::<T>),
+            )
+        };
+        // One commit per handle: release it either way, so a producer that
+        // gives up cannot keep the job alive.
+        unsafe { (api.result_slot_drop)(self.raw) };
+        std::mem::forget(self);
+        if r == 0 {
+            Ok(())
+        } else {
+            // The slot refused it (already committed) and did not take
+            // ownership, so the box is still ours.
+            Err(*unsafe { Box::from_raw(payload) })
+        }
     }
 }
 
-/// Polling-job body: settle the capability's promise via
-/// its resolving functions, then free `data` and report `Done`.
-unsafe extern "C" fn promise_run<T, C>(data: *mut c_void, raw_ctx: ZqRawCtx) -> i32
-where
-    T: 'static,
-    C: for<'a> FnOnce(ZqCtx<'a>, T) -> Result<ZqValue<'a>, ZqError> + 'static,
-{
-    let state = unsafe { &mut *(data as *mut PromiseState<T, C>) };
-    let cx = ZqCtx::from(raw_ctx);
+impl<T: Send + 'static> Clone for ZqResultSlot<T> {
+    fn clone(&self) -> Self {
+        let api = ZqApi::singleton();
+        let raw = unsafe { (api.result_slot_clone)(self.raw) };
+        Self {
+            raw,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
 
-    match state.rx.try_recv() {
-        Ok(t) => {
-            let convert = state
-                .convert
-                .take()
-                .expect("promise job: convert consumed twice");
-            // context must be fresh — it's transient across ticks.
-            match convert(cx, t) {
-                Ok(v) => {
-                    let _ =
-                        cx.call_function(ZqValue::from(state.resolve), ZqValue::undefined(), &[v]);
-                }
-                Err(_) => {
-                    // The convert step failed. If it reported a JS exception
-                    // (e.g. via `ZqCtx::throw_*`), reject with that exception
-                    // and consume it; otherwise use a generic reason.
-                    let reason = cx.take_exception();
-                    // If allocation failed there is no string to reject with;
-                    // `undefined` is a valid rejection reason, whereas `unwrap`
-                    // would abort across the `extern "C"` boundary.
-                    let reason = if reason.is_undefined() {
-                        ZqValue::new_string(cx, "async work failed")
-                            .unwrap_or_else(|_| ZqValue::undefined())
-                    } else {
-                        reason
-                    };
-                    let _ = cx.call_function(
-                        ZqValue::from(state.reject),
-                        ZqValue::undefined(),
-                        &[reason],
-                    );
-                }
+/// Outcome of [`ZqResultSlot::try_take`].
+pub enum ZqSlotTake<T> {
+    /// A committed value was taken.
+    Value(T),
+    /// Nothing yet, but a producer is still alive.
+    Empty,
+    /// Every producer is gone and nothing was ever committed: no value can
+    /// arrive, so a consumer must stop instead of waiting.
+    Abandoned,
+}
+
+impl<T: Send + 'static> ZqResultSlot<T> {
+    /// Take a committed value, for a consumer that drives the slot itself
+    /// (e.g. an async iterator) instead of handing it to a Promise job.
+    ///
+    /// Returns [`ZqSlotTake::Abandoned`] once the last committer handle is
+    /// gone without a value — the wait is over and nothing will arrive.
+    pub fn try_take(&self) -> ZqSlotTake<T> {
+        let api = ZqApi::singleton();
+        let mut out: *mut c_void = std::ptr::null_mut();
+        match unsafe { (api.result_slot_take)(self.raw, &mut out) } {
+            ZQ_SLOT_VALUE => {
+                debug_assert!(!out.is_null(), "slot take reported a value with no payload");
+                ZqSlotTake::Value(*unsafe { Box::from_raw(out as *mut T) })
             }
-            0 // Done
-        }
-        Err(std::sync::mpsc::TryRecvError::Empty) => 1, // Block
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-            // Worker ended without delivering — deterministic reject.
-            state.convert.take();
-            // Fall back to `undefined` rather than aborting if allocation fails.
-            let reason = ZqValue::new_string(cx, "async work dropped without a result")
-                .unwrap_or_else(|_| ZqValue::undefined());
-            let _ = cx.call_function(ZqValue::from(state.reject), ZqValue::undefined(), &[reason]);
-            0 // Done
+            ZQ_SLOT_ABANDONED => ZqSlotTake::Abandoned,
+            _ => ZqSlotTake::Empty,
         }
     }
 }
 
-/// Drop callback for the promise job: the host frees the boxed state when
-/// the job leaves the queue, whether it settled normally or the runtime tore
-/// the queue down. `spawn_run` must not free it.
-unsafe extern "C" fn promise_drop<T, C>(data: *mut c_void)
+impl<T: Send + 'static> Drop for ZqResultSlot<T> {
+    fn drop(&mut self) {
+        let api = ZqApi::singleton();
+        unsafe { (api.result_slot_drop)(self.raw) };
+    }
+}
+
+unsafe extern "C" fn slot_payload_drop<T: Send + 'static>(p: *mut c_void) {
+    if !p.is_null() {
+        drop(unsafe { Box::from_raw(p as *mut T) });
+    }
+}
+
+unsafe extern "C" fn slot_convert_drop<T, C>(data: *mut c_void)
 where
     T: 'static,
     C: 'static,
 {
-    drop(unsafe { Box::from_raw(data as *mut PromiseState<T, C>) });
+    if !data.is_null() {
+        drop(unsafe { Box::from_raw(data as *mut Option<C>) });
+    }
 }
 
-/// GC trace for the promise job: mark the capability's promise and
-/// resolving functions so they survive until the job settles it.
-unsafe extern "C" fn promise_trace<T, C>(data: *mut c_void, gcx: *mut ZqGcTraceCtxS) {
-    let state = unsafe { &*(data as *const PromiseState<T, C>) };
-    let ctx = ZqGcTraceCtx::from(gcx);
-    state.gc_trace(ctx);
+unsafe extern "C" fn slot_convert_trampoline<T, C>(
+    env: ZqRawCtx,
+    convert_data: *mut c_void,
+    payload: *mut c_void,
+) -> ZqRawValue
+where
+    T: Send + 'static,
+    C: for<'a> FnOnce(ZqCtx<'a>, T) -> Result<ZqValue<'a>, ZqError> + 'static,
+{
+    let cx = ZqCtx::from(env);
+    let convert = unsafe { &mut *(convert_data as *mut Option<C>) }
+        .take()
+        .expect("promise slot convert consumed twice");
+    let value = *unsafe { Box::from_raw(payload as *mut T) };
+    match convert(cx, value) {
+        Ok(v) => v.raw(),
+        Err(_) => {
+            // Ensure a pending exception exists for the engine to observe.
+            // If convert already threw, keep it. Otherwise throw a generic one.
+            let api = ZqApi::singleton();
+            let exc = cx.take_exception();
+            if exc.is_undefined() {
+                let _ = cx.throw_internal("async work failed");
+            } else {
+                // rethrow original
+                unsafe { (api.throw)(env, exc.raw()) };
+            }
+            ZqValue::exception_value()
+        }
+    }
 }

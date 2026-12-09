@@ -11,7 +11,7 @@
 
 use std::sync::{Arc, mpsc};
 
-use crate::{ZqCtx, ctx::ZqWakeHandle};
+use crate::{ZqCtx, ZqRawValue, ctx::ZqWakeHandle};
 
 /// Channel sender that wakes the JS event loop automatically.
 ///
@@ -222,6 +222,24 @@ impl<'cx> ZqCtx<'cx> {
         self.spawn_channel_job_inner(label, handler, Hold::Hold)
     }
 
+    /// [`spawn_channel_job`](Self::spawn_channel_job) that keeps JS values alive.
+    ///
+    /// `roots` are the raw handles the handler invokes on later ticks. Nothing
+    /// else references them once the registering call returns, so without this a
+    /// collection would free them mid-stream.
+    pub fn spawn_channel_job_roots<T, H>(
+        &self,
+        label: &'static str,
+        roots: &[ZqRawValue],
+        handler: H,
+    ) -> ZqWakeSender<T>
+    where
+        T: 'static,
+        H: FnMut(ZqCtx<'_>, T) -> ZqChannelPoll + 'static,
+    {
+        self.spawn_channel_job_full(label, roots, handler, Hold::Hold)
+    }
+
     /// [`spawn_channel_job`](Self::spawn_channel_job) for a **long-lived native
     /// event stream** (`onLog`, `onConsole`, request interception, ...), which
     /// differs in two ways:
@@ -231,19 +249,85 @@ impl<'cx> ZqCtx<'cx> {
     /// * Each tick drains the whole channel. Wakes coalesce on the loop's
     ///   self-pipe, so one wake can stand for many messages; draining one per
     ///   tick would strand the rest until unrelated work fired.
-    pub fn spawn_event_job<T, H>(&self, label: &'static str, mut handler: H) -> ZqWakeSender<T>
+    pub fn spawn_event_job<T, H>(&self, label: &'static str, handler: H) -> ZqWakeSender<T>
     where
         T: 'static,
         H: FnMut(ZqCtx<'_>, T) + 'static,
     {
-        self.spawn_channel_job_inner(
+        self.spawn_event_job_roots(label, &[], handler)
+    }
+
+    /// [`spawn_event_job`](Self::spawn_event_job) that keeps JS values alive.
+    ///
+    /// `roots` are the raw handles the handler will use on later ticks — the
+    /// callbacks it invokes, typically. Nothing else references them once the
+    /// registering call returns, so without this a collection would free them
+    /// mid-stream (the classic "works until GC runs" use-after-free).
+    pub fn spawn_event_job_roots<T, H>(
+        &self,
+        label: &'static str,
+        roots: &[ZqRawValue],
+        mut handler: H,
+    ) -> ZqWakeSender<T>
+    where
+        T: 'static,
+        H: FnMut(ZqCtx<'_>, T) + 'static,
+    {
+        self.spawn_channel_job_full(
             label,
+            roots,
             move |cx, msg| {
                 handler(cx, msg);
                 ZqChannelPoll::Continue
             },
             Hold::NoHold,
         )
+    }
+
+    /// [`spawn_channel_job_roots`](Self::spawn_channel_job_roots) over a
+    /// receiver the caller already owns.
+    ///
+    /// For an extension that made the channel itself because a producer needs
+    /// the sender before the stream exists.
+    pub fn install_channel_job_roots<T, H>(
+        &self,
+        label: &'static str,
+        rx: mpsc::Receiver<T>,
+        roots: &[ZqRawValue],
+        handler: H,
+    ) where
+        T: 'static,
+        H: FnMut(ZqCtx<'_>, T) -> ZqChannelPoll + 'static,
+    {
+        self.install_channel_job(label, rx, roots, handler, Hold::Hold);
+    }
+
+    /// [`spawn_event_job_roots`](Self::spawn_event_job_roots) over a receiver
+    /// the caller already owns.
+    ///
+    /// For an extension that made the channel itself because a producer needs
+    /// the sender before the stream exists (the audio backend hands it to a
+    /// callback at open time). The sender is not returned: the caller kept it.
+    pub fn spawn_event_job_on<T, H>(
+        &self,
+        label: &'static str,
+        rx: mpsc::Receiver<T>,
+        roots: &[ZqRawValue],
+        mut handler: H,
+    ) where
+        T: 'static,
+        H: FnMut(ZqCtx<'_>, T) + 'static,
+    {
+        self.install_channel_job(
+            label,
+            rx,
+            roots,
+            move |cx, msg| {
+                handler(cx, msg);
+                ZqChannelPoll::Continue
+            },
+            Hold::NoHold,
+        );
     }
 
     fn spawn_channel_job_inner<T, H>(
@@ -256,18 +340,41 @@ impl<'cx> ZqCtx<'cx> {
         T: 'static,
         H: FnMut(ZqCtx<'_>, T) -> ZqChannelPoll + 'static,
     {
-        let (tx, rx) = self.make_wake_channel::<T>();
+        self.spawn_channel_job_full(label, &[], handler, hold)
+    }
 
+    fn spawn_channel_job_full<T, H>(
+        &self,
+        label: &'static str,
+        roots: &[ZqRawValue],
+        handler: H,
+        hold: Hold,
+    ) -> ZqWakeSender<T>
+    where
+        T: 'static,
+        H: FnMut(ZqCtx<'_>, T) -> ZqChannelPoll + 'static,
+    {
+        let (tx, rx) = self.make_wake_channel::<T>();
+        self.install_channel_job(label, rx, roots, handler, hold);
+        tx
+    }
+
+    fn install_channel_job<T, H>(
+        &self,
+        label: &'static str,
+        rx: mpsc::Receiver<T>,
+        roots: &[ZqRawValue],
+        handler: H,
+        hold: Hold,
+    ) where
+        T: 'static,
+        H: FnMut(ZqCtx<'_>, T) -> ZqChannelPoll + 'static,
+    {
         struct ChannelJob<T, H> {
             label: &'static str,
             rx: mpsc::Receiver<T>,
             handler: H,
             hold: Hold,
-        }
-
-        impl<T, H> crate::gc::ZqGcTrace for ChannelJob<T, H> {
-            // Holds no GC-managed JS values; the extension traces its own.
-            fn trace(&self, _: &mut crate::gc::ZqGcTraceCtx) {}
         }
 
         impl<T, H> crate::ctx::ZqJob for ChannelJob<T, H>
@@ -286,8 +393,8 @@ impl<'cx> ZqCtx<'cx> {
                     match self.rx.try_recv() {
                         Ok(msg) => {
                             let cont = (self.handler)(cx, msg) == ZqChannelPoll::Continue;
+                            #[cfg(debug_assertions)]
                             if !cx.take_exception().is_undefined() {
-                                #[cfg(debug_assertions)]
                                 eprintln!("[channel job:{}] handler left exception", self.label);
                             }
                             if !cont {
@@ -305,13 +412,17 @@ impl<'cx> ZqCtx<'cx> {
             }
         }
 
-        self.add_job(ChannelJob {
-            label,
-            rx,
-            handler,
-            hold,
-        });
-        tx
+        // The engine owns the handles: it copies them into the job, so they
+        // stay reachable for as long as the job is queued.
+        self.add_job(
+            ChannelJob {
+                label,
+                rx,
+                handler,
+                hold,
+            },
+            roots,
+        );
     }
 }
 
