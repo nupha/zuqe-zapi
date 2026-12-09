@@ -170,15 +170,22 @@ both can be in scope at once. Most extensions hand-write
 | `#[zq_export(name = "js")]`                             | a value computed at module load                                                                                                                                                                                                                | `fn f<'a>(ctx: ZqCtx<'a>) -> Result<ZqValue<'a>, ZqError>`                                                |
 | `#[zq_class(name = "Cls", payload = T, …)]`             | a JS class; only `name` is required. `payload` omitted = a stateless class (chapter 4.1); optional extras: `payload_no_gc` (chapter 8), `extends` (4.1), `prototype_members` (4.7), `instance_call = path` (4.1, uncommon: callable instances) | on `struct Cls;`                                                                                          |
 | `#[zq_class_impl]`                                      | the class body                                                                                                                                                                                                                                 | on the inherent `impl Cls`; holds `fn constructor`, `#[zq_method]`, `#[zq_static_method]`                 |
-| `#[zq_method(name = "js", get, set, magic = N)]`        | an instance method (on the prototype)                                                                                                                                                                                                          | inside `#[zq_class_impl]`: `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>` |
-| `#[zq_static_method(name = "js", get, set, magic = N)]` | a static method (on the constructor)                                                                                                                                                                                                           | same shape as `#[zq_method]`                                                                              |
+| `#[zq_method(name = "...", get, set, magic = N)]`        | an instance method (on the prototype)                                                                                                                                                                                                          | inside `#[zq_class_impl]`: `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>` |
+| `#[zq_static_method(name = "...", get, set, magic = N)]` | a static method (on the constructor)                                                                                                                                                                                                           | same shape as `#[zq_method]`                                                                              |
 | `#[derive(ZqGcTrace)]`                                  | mark every field of a payload struct                                                                                                                                                                                                           | on `struct Payload` (chapter 8)                                                                           |
 
 Rules:
 
 - A `#[zq_class]` must be paired with a `#[zq_class_impl]` in the same module.
 - Method names in Rust are normally `CamelCase` because they _are_ the JS names;
-  override with `name = "js_name"`.
+  override with `name = "jsName"`.
+- `#[zq_method]` / `#[zq_static_method]` `name` supports three forms:
+  - omitted: the Rust method identifier is the JS property name.
+  - `name = "jsName"`: a normal string property key.
+  - `name = "[Symbol.xxx]"`: a Symbol-keyed property. Use the exact bracket form
+    `[Symbol.<name>]` (for example `"[Symbol.asyncIterator]"`,
+    `"[Symbol.toStringTag]"`). The symbol name must be identifier-like
+    (`[A-Za-z_$][A-Za-z0-9_$]*`). This works for instance and static methods.
 - The `#[zq_module]` function is always the init hook, whatever it is called.
 - Anything not listed in `exports` does not exist in JS.
 - `exports` is normally an inline list; it can also name a `const`/`static`
@@ -690,6 +697,26 @@ fn set_page_scale<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqE
 
 Prefer an accessor over a `getX()` method when the value is a plain attribute:
 `tree.rootNode` beats `tree.getRootNode()`.
+
+**Method name forms (`#[zq_method]` / `#[zq_static_method]`).**
+
+```rust
+#[zq_method]                                    // JS: obj.doWork()
+fn doWork<'a>(...) -> ... { /* ... */ }
+
+#[zq_method(name = "clear")]                    // JS: obj.clear()
+fn js_clear<'a>(...) -> ... { /* ... */ }
+
+#[zq_method(name = "[Symbol.asyncIterator]")]  // JS: obj[Symbol.asyncIterator]()
+fn async_iter<'a>(...) -> ... { /* ... */ }
+
+#[zq_static_method(name = "[Symbol.toStringTag]", get)] // JS: Cls[Symbol.toStringTag]
+fn to_string_tag<'a>(...) -> ... { Ok(ZqValue::new_string(ctx, "MyClass")?) }
+```
+
+For Symbol keys, `name` must be exactly `"[Symbol.<name>]"` (brackets included),
+for example `"[Symbol.iterator]"` or `"[Symbol.asyncIterator]"`. A normal string
+name remains a normal string property.
 
 **A property is one body.** Two methods that publish the same JS name are a
 compile error (`publishes the JS name 'tag' twice`), so a getter/setter pair is

@@ -63,9 +63,27 @@ Quick decision:
 - Do not use channel+waker for one-shot data when a result slot is enough.
 - Never use a bare `mpsc`/queue without wake.
 
-## Pattern 1: one-shot background work (result slot)
+## Chapter 1: Creating Promises (one-shot async)
 
-This is the full path; keep it inline so wake/settle is visible.
+A Promise represents **one** eventual outcome: fulfilled with one value, or
+rejected with one reason. The cases 1.1-1.4 below are all one-shot. For continuous
+data (streams, chunks, events), go to chapter 2 instead.
+
+**First choice:** 1.1 (result slot). It is the simplest one-shot path.
+**Do not choose unless necessary:** channel/waker/feed machinery for one-shot
+data; use it only when the data is truly continuous/multiple values.
+
+Common rules:
+- Validate arguments/`this` synchronously on the JS thread before creating async work.
+- Return `Err(ctx.throw_type/range/...)` for immediate argument errors.
+- Create the Promise only when the call has accepted the request.
+- Move only owned Rust/`Send` data into background work; build JS values on the JS thread.
+- `ZqPromiseKeepAlive::Always` keeps the loop alive while waiting; `WhileObserved` allows idle exit when not observed.
+
+### 1.1 (first choice): result slot + `promise_from_result_slot`
+
+Use for one blocking computation/I/O or one completion signal. This is the
+simplest and preferred one-shot pattern.
 
 ```rust
 #[zq_method]
@@ -74,11 +92,11 @@ fn readFile<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqErr
     let path = JsDatabase::with_payload(cc.this(), |p| p.path.clone())
         .ok_or_else(|| ctx.throw_type("not a Database"))?;
 
-    // JS thread: slot is bound to this event loop.
+    // JS thread: create slot bound to this event loop.
     let slot = ctx.new_result_slot::<Result<Vec<u8>, String>>()?;
     let producer = slot.clone();
 
-    // Worker thread: Rust data only.
+    // Background work: Rust data only; never touch ZqCtx/ZqValue.
     std::thread::spawn(move || {
         let r = std::fs::read(&path).map_err(|e| e.to_string());
         let _ = producer.commit(r); // stores result AND wakes parked loop
@@ -88,7 +106,7 @@ fn readFile<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqErr
     ctx.promise_from_result_slot(
         slot,
         ZqPromiseKeepAlive::Always,
-        &[],
+        &[], // roots used by convert; pass JS values when convert needs them
         |cx, res| match res {
             Ok(bytes) => ZqValue::typed_array(cx, &bytes),
             Err(e) => Err(cx.throw_internal(&e)),
@@ -99,13 +117,13 @@ fn readFile<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqErr
 
 Notes:
 - `commit()` is thread-safe and wakes the parked loop.
-- Dropping the last slot handle without commit wakes the engine so it can observe
-  abandonment (no silent hang). Treat abandonment as terminal.
-- `convert` runs on JS thread; `Err` rejects (pending JS exception wins).
+- If the last slot handle is dropped without commit, the engine observes
+  abandonment (no silent hang). Do not leak producers.
+- `convert` runs on the JS thread. `Err` rejects the Promise.
 
-## Pattern 2: Future executor (`promise_fut`)
+### 1.2: one-shot Rust `Future` (`promise_fut`)
 
-Use when you already have a Rust async runtime.
+Use when the work is naturally a Rust `Future` on an executor.
 
 ```rust
 #[zq_module(name = "myext", exports = [fetch_data])]
@@ -131,14 +149,17 @@ Signature facts: `promise_fut(keep_alive, fut, spawn: Option<ZqExecutor>, roots,
 Future output is `Result<T, E>` (`E: Display + Send + 'static`); `Err` rejects.
 Default executor is per runtime; first `set_default_executor` wins.
 
-## Pattern 3: poll a slot/job (`promise_with_job`)
+### 1.3: poll/wait for readiness (`promise_with_job`)
 
-Use when JS should get a Promise but readiness is observed by polling.
+Use when JS needs a Promise now, but completion is observed by polling a slot or
+state machine on JS ticks.
 
 ```rust
 let slot = ctx.new_result_slot::<Result<(), String>>()?;
 let producer = slot.clone();
-std::thread::spawn(move || { let _ = producer.commit(Ok(())); });
+std::thread::spawn(move || {
+    let _ = producer.commit(Ok(())); // commit wakes the loop
+});
 
 ctx.promise_with_job(ZqPromiseKeepAlive::Always, &[], move |cx| match slot.try_take() {
     ZqSlotTake::Value(Ok(())) => ZqJobStep::resolve(ZqValue::undefined()),
@@ -152,9 +173,33 @@ ctx.promise_with_job(ZqPromiseKeepAlive::Always, &[], move |cx| match slot.try_t
 })
 ```
 
-`promise_with_job` owns Promise + polling job. Handle `Abandoned` as terminal.
+`promise_with_job` owns the Promise and polling job. Return `ZqJobStep::Pending`
+while waiting. Treat `Abandoned` as terminal, not `Pending`.
 
-## Pattern 4: message stream to JS callbacks (`wake_channel` + `add_job`)
+### 1.4: already-known one-shot result
+
+Use when the value is already available but the API shape is Promise. Create the
+slot, wire the Promise, then commit the value.
+
+```rust
+let slot = ctx.new_result_slot::<ZqRawValue>()?;
+let promise = ctx.promise_from_result_slot(slot.clone(), ZqPromiseKeepAlive::Always, &[], |_cx, raw| {
+    Ok(ZqValue::from(raw))
+})?;
+let value = ZqValue::new_string(ctx, "ready")?;
+let _ = slot.commit(value.raw());
+Ok(promise)
+```
+
+This is still one-shot. Do not turn repeated values into repeated Promise
+creation when the real model is a stream; use a feed/channel pattern instead.
+
+## Chapter 2: Continuous feeds (not Promises)
+
+A feed delivers many values over time. Do not model it as a Promise; use a
+channel + job or an async iterator.
+
+### 2.1: message stream to JS callbacks (`wake_channel` + `add_job`)
 
 Use this when a producer pushes messages and JS should react by callback. A
 wake-aware channel carries messages; a `ZqJob` drains and calls JS callbacks on
@@ -190,7 +235,7 @@ Rules:
 - Use `ZqPoll::AgainNoHold` for idle listeners that must not keep process alive.
 - `roots` must include every `ZqRawValue` the job can touch.
 
-## Pattern 5: feed an async iterator (custom queue + waker)
+### 2.2: async iterator (custom queue + waker)
 
 This is the dead-hang hotspot. `AsyncIterResult::Wait` means "poll later"; only a
 wake makes "later" happen.
