@@ -19,6 +19,7 @@ zapi async code has two planes:
   the loop.
 
 Hard rules:
+
 - `ZqCtx`/`ZqValue` are JS-thread-only and not `Send`. Never move them across
   threads and never store `ZqCtx`.
 - Move only owned Rust/`Send` data across threads. Convert Rust data to JS
@@ -46,18 +47,19 @@ First decide the data shape:
   - **First choice:** `wake_channel + add_job` for callback-push streams, or
     `custom queue + ZqWaker + new_async_iterator` for pull/`for await` feeds.
 
-| You need | Use | Wake/settle behavior | Typical case |
-| --- | --- | --- | --- |
-| One-shot result/signal -> one Promise | `new_result_slot` + producer `commit` + `promise_from_result_slot` | `commit()` wakes; engine settles Promise; last-handle drop without commit wakes and abandons | one blocking computation, one I/O result, one completion signal |
-| One-shot Rust `Future` -> one Promise | `promise_fut(keep_alive, fut, spawn, roots, convert)` | executor runs future; result is delivered through slot/wake path; `convert` on JS thread | one async runtime / network call |
-| One-shot Promise driven by polling/state machine | `promise_with_job(keep_alive, roots, poll)` | engine polls `ZqJobStep`; producer must wake when committing observed slot/state | "wait until ready/closed" |
-| Continuous/multiple messages -> JS callbacks | `wake_channel`/`wake_sync_channel` + `add_job` | sender wakes on `send()` and `Drop`; job drains with `try_recv()` and returns `Again`/`AgainNoHold` | device/audio/event callback pump |
-| Continuous/multiple values -> JS pulls (`for await`) | `waker()` + `ZqWaker::notify` + `new_async_iterator` | `notify()` mutates+wakes; iterator returns `Wait` when empty and is polled after wake | file/stream feed, pull-based async iterator/generator consumer |
-| Custom queue but need raw handle control | `wake_handle().share()` (`Arc<ZqWakeHandle>`) | call `wake()` after mutation; you own queue discipline | specialized multi-producer queue |
-| Idle listener should not keep process alive | job returns `ZqPoll::AgainNoHold` | loop can exit when only this job is pending | event subscription with no active work |
-| In-flight work must keep process alive | `ZqPromiseKeepAlive::Always` / `ZqPoll::Again` | prevents premature exit while work is pending | active request/worker reply |
+| You need                                             | Use                                                                | Wake/settle behavior                                                                                | Typical case                                                    |
+| ---------------------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| One-shot result/signal -> one Promise                | `new_result_slot` + producer `commit` + `promise_from_result_slot` | `commit()` wakes; engine settles Promise; last-handle drop without commit wakes and abandons        | one blocking computation, one I/O result, one completion signal |
+| One-shot Rust `Future` -> one Promise                | `promise_fut(keep_alive, fut, spawn, roots, convert)`              | executor runs future; result is delivered through slot/wake path; `convert` on JS thread            | one async runtime / network call                                |
+| One-shot Promise driven by polling/state machine     | `promise_with_job(keep_alive, roots, poll)`                        | engine polls `ZqJobStep`; producer must wake when committing observed slot/state                    | "wait until ready/closed"                                       |
+| Continuous/multiple messages -> JS callbacks         | `wake_channel`/`wake_sync_channel` + `add_job`                     | sender wakes on `send()` and `Drop`; job drains with `try_recv()` and returns `Again`/`AgainNoHold` | device/audio/event callback pump                                |
+| Continuous/multiple values -> JS pulls (`for await`) | `waker()` + `ZqWaker::notify` + `new_async_iterator`               | `notify()` mutates+wakes; iterator returns `Wait` when empty and is polled after wake               | file/stream feed, pull-based async iterator/generator consumer  |
+| Custom queue but need raw handle control             | `wake_handle().share()` (`Arc<ZqWakeHandle>`)                      | call `wake()` after mutation; you own queue discipline                                              | specialized multi-producer queue                                |
+| Idle listener should not keep process alive          | job returns `ZqPoll::AgainNoHold`                                  | loop can exit when only this job is pending                                                         | event subscription with no active work                          |
+| In-flight work must keep process alive               | `ZqPromiseKeepAlive::Always` / `ZqPoll::Again`                     | prevents premature exit while work is pending                                                       | active request/worker reply                                     |
 
 Quick decision:
+
 - One-shot value/signal (single completion): result slot (`commit`) or `promise_fut`; use `promise_with_job` only when polling is needed.
 - Continuous values/messages (stream/feed): `wake_channel + add_job` for callback push, or `ZqWaker + new_async_iterator` for pull/`for await`.
 - Do not use channel+waker for one-shot data when a result slot is enough.
@@ -74,6 +76,7 @@ data (streams, chunks, events), go to chapter 2 instead.
 data; use it only when the data is truly continuous/multiple values.
 
 Common rules:
+
 - Validate arguments/`this` synchronously on the JS thread before creating async work.
 - Return `Err(ctx.throw_type/range/...)` for immediate argument errors.
 - Create the Promise only when the call has accepted the request.
@@ -116,6 +119,7 @@ fn readFile<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqErr
 ```
 
 Notes:
+
 - `commit()` is thread-safe and wakes the parked loop.
 - If the last slot handle is dropped without commit, the engine observes
   abandonment (no silent hang). Do not leak producers.
@@ -230,6 +234,7 @@ drop(tx); // wakes so job observes Disconnected
 ```
 
 Rules:
+
 - `send()`/drop wake automatically; do not use bare `mpsc::Sender`.
 - Drain fully each tick (`try_recv` loop) because wakes coalesce.
 - Use `ZqPoll::AgainNoHold` for idle listeners that must not keep process alive.
@@ -288,6 +293,11 @@ also wake; `ZqWaker` drop wakes as a safety net.
 - **JS value crossed threads / `ZqCtx` stored**: UB or wrong context. Move Rust data only.
 - **Missing roots**: callback/raw handle captured by job not passed to `add_job` roots
   or not GC-traced -> UAF/crash.
+- **Payload borrow across async setup**: a `with_payload*` closure that builds the
+  Promise/job (`promise_from_result_slot`, `promise_with_job`, `add_job`,
+  `spawn_event_job`) or throws (`ctx.throw_*`) crosses a GC safepoint with the
+  payload borrowed — debug abort, or an untraced handle in release. Fix: snapshot
+  in the closure, then build the Promise outside (see SKILL.md §4.1).
 - **Wrong keep-alive mode**: `Again` keeps process alive; idle listener should use
   `AgainNoHold`. Promise wait uses `ZqPromiseKeepAlive`.
 - **Forgot abandoned slot**: producer died without commit; handle as terminal error.

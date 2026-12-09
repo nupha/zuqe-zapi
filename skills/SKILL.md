@@ -163,16 +163,16 @@ One name to watch: `#[derive(ZqGcTrace)]` is re-exported as
 both can be in scope at once. Most extensions hand-write
 `impl ZqGcTrace for ...` and never use the derive.
 
-| Macro                                                   | Use for                                                                                                                                                                                                                                        | Shape                                                                                                     |
-| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Macro                                                                  | Use for                                                                                                                                                                                                                                        | Shape                                                                                                     |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | `#[zq_module(name, version = "1.2.3", exports = [...], finalize = f)]` | one per module                                                                                                                                                                                                                                 | `fn module_init()` or `fn module_init(ctx: &ZqCtx) -> Result<(), ZqError>`                                |
-| `#[zq_function(name = "js", magic = N)]`                | a free function                                                                                                                                                                                                                                | `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>`                            |
-| `#[zq_export(name = "js")]`                             | a value computed at module load                                                                                                                                                                                                                | `fn f<'a>(ctx: ZqCtx<'a>) -> Result<ZqValue<'a>, ZqError>`                                                |
-| `#[zq_class(name = "Cls", payload = T, …)]`             | a JS class; only `name` is required. `payload` omitted = a stateless class (chapter 4.1); optional extras: `payload_no_gc` (chapter 8), `extends` (4.1), `prototype_members` (4.7), `instance_call = path` (4.1, uncommon: callable instances) | on `struct Cls;`                                                                                          |
-| `#[zq_class_impl]`                                      | the class body                                                                                                                                                                                                                                 | on the inherent `impl Cls`; holds `fn constructor`, `#[zq_method]`, `#[zq_static_method]`                 |
-| `#[zq_method(name = "...", get, set, magic = N)]`        | an instance method (on the prototype)                                                                                                                                                                                                          | inside `#[zq_class_impl]`: `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>` |
-| `#[zq_static_method(name = "...", get, set, magic = N)]` | a static method (on the constructor)                                                                                                                                                                                                           | same shape as `#[zq_method]`                                                                              |
-| `#[derive(ZqGcTrace)]`                                  | mark every field of a payload struct                                                                                                                                                                                                           | on `struct Payload` (chapter 8)                                                                           |
+| `#[zq_function(name = "js", magic = N)]`                               | a free function                                                                                                                                                                                                                                | `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>`                            |
+| `#[zq_export(name = "js")]`                                            | a value computed at module load                                                                                                                                                                                                                | `fn f<'a>(ctx: ZqCtx<'a>) -> Result<ZqValue<'a>, ZqError>`                                                |
+| `#[zq_class(name = "Cls", payload = T, …)]`                            | a JS class; only `name` is required. `payload` omitted = a stateless class (chapter 4.1); optional extras: `payload_no_gc` (chapter 8), `extends` (4.1), `prototype_members` (4.7), `instance_call = path` (4.1, uncommon: callable instances) | on `struct Cls;`                                                                                          |
+| `#[zq_class_impl]`                                                     | the class body                                                                                                                                                                                                                                 | on the inherent `impl Cls`; holds `fn constructor`, `#[zq_method]`, `#[zq_static_method]`                 |
+| `#[zq_method(name = "...", get, set, magic = N)]`                      | an instance method (on the prototype)                                                                                                                                                                                                          | inside `#[zq_class_impl]`: `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>` |
+| `#[zq_static_method(name = "...", get, set, magic = N)]`               | a static method (on the constructor)                                                                                                                                                                                                           | same shape as `#[zq_method]`                                                                              |
+| `#[derive(ZqGcTrace)]`                                                 | mark every field of a payload struct                                                                                                                                                                                                           | on `struct Payload` (chapter 8)                                                                           |
 
 Rules:
 
@@ -463,9 +463,20 @@ impl JsDatabase {
 `JsDatabase::with_payload` / `with_payload_mut` return `None` for anything that
 is not an instance.
 
-**Only touch Rust data inside the closure.** Do not call JS, allocate JS values,
-or `take_payload` while the payload is borrowed. Copy data out (or return it
-from the closure), then perform JS-facing work outside:
+**Inside the closure, touch only the payload's Rust data.** The borrow must not
+cross a GC safepoint or re-enter the module:
+
+- no JS or engine call — `call`/`invoke`/`new_*`, property access, `add_job`, and
+  `ctx.throw_*` too (building the error object allocates). Anything that takes a
+  `ZqCtx` counts, apart from pure accessors such as `module_path()`;
+- no `take_payload` — it frees the payload the borrow points at;
+- nothing that can run extension code again (a getter, a thenable, a job tick).
+
+At a safepoint the collector traces the payload through a shared reference. With
+a live `&mut` that is aliasing UB, and a JS handle moved out of the payload in
+between is no longer seen by the trace, so the collector may free it while the
+raw handle you kept still points at it. Snapshot what you need, then do
+JS-facing work outside:
 
 ```rust
 // right: copy out inside the closure, then call JS outside
@@ -475,12 +486,22 @@ let v = ctx.call_function(cb, ZqValue::undefined(), &[])?;
 JsDatabase::with_payload_mut(cc.this(), |p| {
     p.last_seen = Some(v.raw());      // `last_seen` = whatever your payload has
 })
-.ok_or_else(|| ctx.throw_type("not a Database"))?;
+.ok_or_else(|| {
+    ctx.throw_type("not a Database");
+})?;
 ```
 
-The borrow guard makes re-entry/allocation/`take_payload` during a borrow fail
-loudly in debug builds (and trace callbacks assert they do not observe a
-borrowed payload).
+The borrow guard makes such a violation fail loudly in debug builds (and the
+generated trace asserts it never observes a borrowed payload), turning a rare
+use-after-free into an immediate abort. Release builds compile the check out;
+the rule still holds.
+
+**Borrow checklist** — every `with_payload*` closure must:
+
+- touch only the payload's own Rust data (no `ZqCtx` call, no JS value built);
+- never `take_payload` or otherwise detach the payload;
+- return owned/copied data, not a reference that outlives the closure;
+- not re-enter the module (no callback, getter or job that can run your code).
 
 Any method may return a Promise - a method is not "sync" or "async", it just
 returns whatever the body returns (see 4.3).
@@ -644,6 +665,7 @@ Use the dedicated guide for patterns, case studies, and facility selection:
   `wake_channel + add_job`, async-iterator feed + `ZqWaker`, wake rules, pitfalls.
 
 Quick selection:
+
 - One result -> Promise: `new_result_slot()` + `commit()` + `promise_from_result_slot()` (worker thread only when work must leave JS thread).
 - Rust `Future` -> Promise: `promise_fut()` (`set_default_executor` once per runtime).
 - Promise driven by polling/state machine: `promise_with_job()` returning `ZqJobStep`.
@@ -1132,6 +1154,10 @@ Or `#[derive(ZqGcTrace)]` on the payload, which marks every field and forwards
 through `Option`, `Vec` and `Box`. The derive needs **named** fields: a tuple or
 newtype payload needs a hand-written `impl ZqGcTrace for ...`.
 
+The trace runs at GC safepoints, through a shared reference to the payload. Keep
+`with_payload*` closures free of JS/engine calls so a trace can never observe a
+live borrow (§4.1).
+
 **`payload_no_gc` is an optimization, not a default.** A traced payload is always
 correct; an untraced one is an assertion you are making. Omitting it costs a
 per-instance indirect call per collection, so leave it off unless you have
@@ -1213,40 +1239,40 @@ confirm it does something:
 
 ## 9. Pitfalls
 
-| pitfall                                                               | consequence                                                | rule                                                                   |
-| --------------------------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `payload_no_gc` on a payload holding a JS value                       | process dies                                               | unsure? leave it off - chapter 8                                       |
-| forgetting one `mark` among several                                   | crash on that callback only                                | mark every handle                                                      |
-| `string_read_utf8` error swallowed                                    | pending exception trips a later assert                     | propagate, or use `coerce_string` / `try_string_read_utf8`             |
-| `let _ =` on a fallible call                                          | error silently lost                                        | propagate with `?`; only `mark` in `trace`                             |
-| storing a `ZqCtx`                                                     | dangling context                                           | take it per tick                                                       |
-| sending a JS value to a worker thread                                 | engine data race                                           | convert on the JS thread                                               |
-| `AsyncIterResult::Wait` / `ZqPoll::Again` but producer never wakes     | iterator/job hangs forever (engine parked)                 | wake on every state change: `ZqWaker::notify` / wake channel send+drop; see [async.md](./async.md) |
-| bare `mpsc::Sender` / custom queue without waker                      | lost wakeup, loop parks forever                            | use `wake_channel`/`wake_sync_channel`, or `cx.waker()` + `notify()`   |
-| finish/fail/stop mutates queue but does not wake                      | consumer stuck on last `Wait`/`Again`                      | wake on terminal transitions too; `ZqWaker`/wake sender Drop wakes      |
-| unbounded queue, no backpressure                                      | silent memory growth                                       | bound it (`wake_sync_channel` / bounded queue) and count drops         |
-| `null` treated as omitted                                             | wrong contract, silent default                             | only `undefined` is omitted                                            |
-| installing a member at runtime when the name is known at compile time | half-installed class, name in two places, magic in a third | declare it: `#[zq_method]`, else `#[zq_class(prototype_members = ..)]` |
-| implicit coercion or truncation                                       | wrong values, no error                                     | strict checks; `TypeError` vs `RangeError`                             |
-| a keep-alive job for an idle event listener                           | program never exits                                        | return `ZqPoll::AgainNoHold` for idle listeners; `Again` only for real pending work |
-| listener registered twice                                             | every event delivered twice                                | replace and abort the old task / drop old sender                       |
-| callback argument not validated                                       | events silently dropped                                    | check `is_callable()` at registration                                  |
-| `ZqRuntimeState::with` re-entering the same slot                      | panic, by design                                           | do not call the same slot inside `f`                                   |
-| finalize hook calling a JS API                                        | crash at teardown                                          | drop state, do not trace it                                            |
-| resolving a bundled resource against the cwd                          | works in dev, missing in the install                       | resolve against `module_path()`'s directory                            |
-| stale build after a scripted edit                                     | you test the wrong binary                                  | rebuild, restart the host process                                      |
-| `arg_f64` treated as a type check                                     | `"5"` silently becomes `5`                                 | coercions are not checks - test `kind()` first (chapter 5)             |
-| release build                                                         | memory bugs become silent corruption                       | debug everywhere                                                       |
-| `panic!` / `unwrap()` / an index in a body, `finalize`, or `trace`    | process aborts (`panic in a function that cannot unwind`)  | return `Err(ctx.throw_*)`; never unwrap script-controlled data         |
-| calling JS / allocating / `take_payload` inside `with_payload*`       | re-entry, GC trace while borrowed, or use-after-take       | copy out/return from closure, then do JS-facing work outside           |
-| `trace` doing more than marking                                       | heap use during collection                                 | only `gcx.mark(...)`                                                   |
-| a getter and a setter as two methods                                  | compile error: the JS name is published twice              | one body with `get, set`, branch on `cc.is_empty()`                    |
-| `instanceof` against a `new_function` value                           | `TypeError: operand 'prototype' property is not an object` | expose a class, not a bare function                                    |
-| optional parameter with `arg_enum`                                    | `undefined` rejected as a `RangeError`                     | include `"undefined"` in the allowed list                              |
-| `get_f64_str` / `get_bool_str` on a string field                      | silent coercion (`"5"` -> 5.0)                             | strict check with `kind()` when it matters                             |
-| `typed_array` assumed to be zero-copy                                 | JS mutations do not reach your `Vec`                       | it copies; copy back explicitly                                        |
-| accepting any buffer in `buf_bytes`                                   | a wrong view is reinterpreted silently                     | pin the `ZqBufKind` from `get_buf_type`                                |
-| `i64` / `f16` / a struct in `typed_array`                             | does not compile (`ZqTypedArrayElem` is sealed)            | `new_buf` with raw bytes and a `ZqBufKind`                             |
+| pitfall                                                                                                       | consequence                                                                                                                                  | rule                                                                                               |
+| ------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `payload_no_gc` on a payload holding a JS value                                                               | process dies                                                                                                                                 | unsure? leave it off - chapter 8                                                                   |
+| forgetting one `mark` among several                                                                           | crash on that callback only                                                                                                                  | mark every handle                                                                                  |
+| `string_read_utf8` error swallowed                                                                            | pending exception trips a later assert                                                                                                       | propagate, or use `coerce_string` / `try_string_read_utf8`                                         |
+| `let _ =` on a fallible call                                                                                  | error silently lost                                                                                                                          | propagate with `?`; only `mark` in `trace`                                                         |
+| storing a `ZqCtx`                                                                                             | dangling context                                                                                                                             | take it per tick                                                                                   |
+| sending a JS value to a worker thread                                                                         | engine data race                                                                                                                             | convert on the JS thread                                                                           |
+| `AsyncIterResult::Wait` / `ZqPoll::Again` but producer never wakes                                            | iterator/job hangs forever (engine parked)                                                                                                   | wake on every state change: `ZqWaker::notify` / wake channel send+drop; see [async.md](./async.md) |
+| bare `mpsc::Sender` / custom queue without waker                                                              | lost wakeup, loop parks forever                                                                                                              | use `wake_channel`/`wake_sync_channel`, or `cx.waker()` + `notify()`                               |
+| finish/fail/stop mutates queue but does not wake                                                              | consumer stuck on last `Wait`/`Again`                                                                                                        | wake on terminal transitions too; `ZqWaker`/wake sender Drop wakes                                 |
+| unbounded queue, no backpressure                                                                              | silent memory growth                                                                                                                         | bound it (`wake_sync_channel` / bounded queue) and count drops                                     |
+| `null` treated as omitted                                                                                     | wrong contract, silent default                                                                                                               | only `undefined` is omitted                                                                        |
+| installing a member at runtime when the name is known at compile time                                         | half-installed class, name in two places, magic in a third                                                                                   | declare it: `#[zq_method]`, else `#[zq_class(prototype_members = ..)]`                             |
+| implicit coercion or truncation                                                                               | wrong values, no error                                                                                                                       | strict checks; `TypeError` vs `RangeError`                                                         |
+| a keep-alive job for an idle event listener                                                                   | program never exits                                                                                                                          | return `ZqPoll::AgainNoHold` for idle listeners; `Again` only for real pending work                |
+| listener registered twice                                                                                     | every event delivered twice                                                                                                                  | replace and abort the old task / drop old sender                                                   |
+| callback argument not validated                                                                               | events silently dropped                                                                                                                      | check `is_callable()` at registration                                                              |
+| `ZqRuntimeState::with` re-entering the same slot                                                              | panic, by design                                                                                                                             | do not call the same slot inside `f`                                                               |
+| finalize hook calling a JS API                                                                                | crash at teardown                                                                                                                            | drop state, do not trace it                                                                        |
+| resolving a bundled resource against the cwd                                                                  | works in dev, missing in the install                                                                                                         | resolve against `module_path()`'s directory                                                        |
+| stale build after a scripted edit                                                                             | you test the wrong binary                                                                                                                    | rebuild, restart the host process                                                                  |
+| `arg_f64` treated as a type check                                                                             | `"5"` silently becomes `5`                                                                                                                   | coercions are not checks - test `kind()` first (chapter 5)                                         |
+| release build                                                                                                 | memory bugs become silent corruption                                                                                                         | debug everywhere                                                                                   |
+| `panic!` / `unwrap()` / an index in a body, `finalize`, or `trace`                                            | process aborts (`panic in a function that cannot unwind`)                                                                                    | return `Err(ctx.throw_*)`; never unwrap script-controlled data                                     |
+| crossing a GC safepoint (any JS/engine call, `ctx.throw_*` included) or `take_payload` inside `with_payload*` | a live borrow is traced (aliasing UB), a moved-out handle goes untraced and can be collected, re-entry can double-borrow or free the payload | snapshot pure Rust data inside the closure; do every JS-facing call outside                        |
+| `trace` doing more than marking                                                                               | heap use during collection                                                                                                                   | only `gcx.mark(...)`                                                                               |
+| a getter and a setter as two methods                                                                          | compile error: the JS name is published twice                                                                                                | one body with `get, set`, branch on `cc.is_empty()`                                                |
+| `instanceof` against a `new_function` value                                                                   | `TypeError: operand 'prototype' property is not an object`                                                                                   | expose a class, not a bare function                                                                |
+| optional parameter with `arg_enum`                                                                            | `undefined` rejected as a `RangeError`                                                                                                       | include `"undefined"` in the allowed list                                                          |
+| `get_f64_str` / `get_bool_str` on a string field                                                              | silent coercion (`"5"` -> 5.0)                                                                                                               | strict check with `kind()` when it matters                                                         |
+| `typed_array` assumed to be zero-copy                                                                         | JS mutations do not reach your `Vec`                                                                                                         | it copies; copy back explicitly                                                                    |
+| accepting any buffer in `buf_bytes`                                                                           | a wrong view is reinterpreted silently                                                                                                       | pin the `ZqBufKind` from `get_buf_type`                                                            |
+| `i64` / `f16` / a struct in `typed_array`                                                                     | does not compile (`ZqTypedArrayElem` is sealed)                                                                                              | `new_buf` with raw bytes and a `ZqBufKind`                                                         |
 
 ## 10. API map
 
@@ -1351,18 +1377,19 @@ taking a UTF-8 `&str` (no intermediate JS string).
 
 ### 10.9 Async and the event loop
 
-| need                                    | call                                                                                                                                                    |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| one result from a worker thread         | `new_result_slot()` + worker `slot.commit(v)` + `promise_from_result_slot(slot, keep_alive, roots, convert)` (see 4.3/4.4)                             |
-| one result from a Rust `Future`         | `promise_fut(keep_alive, fut, spawn: Option<ZqExecutor>, roots, convert)`; `spawn=None` uses default executor                                           |
-| name the executor once (per runtime)    | `set_default_executor(\|fut\| { runtime.spawn(fut); })` (`ZqExecutor = fn(Pin<Box<dyn Future<Output=()> + Send>>)`); first call wins                    |
-| poll/settle a Promise manually          | `promise_with_job(keep_alive, roots, poll)` where `poll: FnMut(ZqCtx) -> ZqJobStep`; `ZqJobStep::{Pending, resolve(v), reject(v)}`                      |
-| a persistent polling job                | `add_job(job, roots: &[ZqRawValue])` (`ZqJob::run -> ZqPoll::{Done, Again, AgainNoHold}`); `Again` keeps loop alive, `AgainNoHold` does not              |
-| wake-aware mpsc channel                 | `wake_channel::<T>() -> (ZqWakeSender<T>, Receiver<T>)` (unbounded) / `wake_sync_channel::<T>(bound)` (bounded, backpressure)                           |
-| wake without a message / custom queue   | `waker() -> ZqWaker` (`notify(|| mutate)`, `wake()`); or `wake_handle().share() -> Arc<ZqWakeHandle>`                                                  |
-| a pull-based stream                     | `new_async_iterator(iter)` (`ZqAsyncIterable::{next, on_return}`) -> `AsyncIterResult::{Value, Done, Wait}`                                             |
+| need                                  | call                                                                                                                                        |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --- | -------------------------------------------------------------------- |
+| one result from a worker thread       | `new_result_slot()` + worker `slot.commit(v)` + `promise_from_result_slot(slot, keep_alive, roots, convert)` (see 4.3/4.4)                  |
+| one result from a Rust `Future`       | `promise_fut(keep_alive, fut, spawn: Option<ZqExecutor>, roots, convert)`; `spawn=None` uses default executor                               |
+| name the executor once (per runtime)  | `set_default_executor(\|fut\| { runtime.spawn(fut); })` (`ZqExecutor = fn(Pin<Box<dyn Future<Output=()> + Send>>)`); first call wins        |
+| poll/settle a Promise manually        | `promise_with_job(keep_alive, roots, poll)` where `poll: FnMut(ZqCtx) -> ZqJobStep`; `ZqJobStep::{Pending, resolve(v), reject(v)}`          |
+| a persistent polling job              | `add_job(job, roots: &[ZqRawValue])` (`ZqJob::run -> ZqPoll::{Done, Again, AgainNoHold}`); `Again` keeps loop alive, `AgainNoHold` does not |
+| wake-aware mpsc channel               | `wake_channel::<T>() -> (ZqWakeSender<T>, Receiver<T>)` (unbounded) / `wake_sync_channel::<T>(bound)` (bounded, backpressure)               |
+| wake without a message / custom queue | `waker() -> ZqWaker` (`notify(                                                                                                              |     | mutate)`, `wake()`); or `wake_handle().share() -> Arc<ZqWakeHandle>` |
+| a pull-based stream                   | `new_async_iterator(iter)` (`ZqAsyncIterable::{next, on_return}`) -> `AsyncIterResult::{Value, Done, Wait}`                                 |
 
 Key semantics:
+
 - `ZqResultSlot::commit` wakes the parked loop; dropping the last uncommitted slot also wakes so the engine can observe abandonment.
 - `ZqWakeSender/ZqWakeSyncSender` wake on successful send and on Drop. `ZqWaker::notify` ties mutation+wake together.
 - `AsyncIterResult::Wait` and `ZqPoll::Again/AgainNoHold` do **not** wake by themselves; a producer must wake after making progress. See [async.md](./async.md).
@@ -1380,15 +1407,15 @@ Key semantics:
 
 ### 10.11 The declared surface
 
-| need                                                                                                                                                                                                                                       | call                                                                                                                                                             |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| proc macros                                                                                                                                                                                                                                | `#[zq_module]`, `#[zq_function]`, `#[zq_export]`, `#[zq_class]`, `#[zq_class_impl]`, `#[zq_method]`, `#[zq_static_method]`, `#[derive(ZqGcTrace)]`               |
-| generated per class                                                                                                                                                                                                                        | `Cls::{class_def, register, register_id, new_instance, with_payload, with_payload_mut, take_payload}`, plus `item`, `items`                                        |
-| generated per `#[zq_function]`                                                                                                                                                                                                             | `f::{trampoline, call, item, items}`                                                                                                                             |
-| generated per `#[zq_export]`                                                                                                                                                                                                               | `f::{item, items}` (no trampoline/call - a value is built once, not called)                                                                                      |
-| a prototype whose members come from a table                                                                                                                                                                                                | `#[zq_class(prototype_members = ..)]` (compile time), or `class_install_prototype_members` (runtime)                                                             |
-| a class value back as a handle                                                                                                                                                                                                             | `Class::from_def` (unsafe)                                                                                                                                       |
-| the loaded dylib's resolved path (not the name JS imported it by), `None` if the host gave none. Its parent is where to resolve bundled resources. Call once in `module_init` and cache it; copy resources beside the dylib in production. | `module_path`                                                                                                                                                    |
+| need                                                                                                                                                                                                                                       | call                                                                                                                                               |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| proc macros                                                                                                                                                                                                                                | `#[zq_module]`, `#[zq_function]`, `#[zq_export]`, `#[zq_class]`, `#[zq_class_impl]`, `#[zq_method]`, `#[zq_static_method]`, `#[derive(ZqGcTrace)]` |
+| generated per class                                                                                                                                                                                                                        | `Cls::{class_def, register, register_id, new_instance, with_payload, with_payload_mut, take_payload}`, plus `item`, `items`                        |
+| generated per `#[zq_function]`                                                                                                                                                                                                             | `f::{trampoline, call, item, items}`                                                                                                               |
+| generated per `#[zq_export]`                                                                                                                                                                                                               | `f::{item, items}` (no trampoline/call - a value is built once, not called)                                                                        |
+| a prototype whose members come from a table                                                                                                                                                                                                | `#[zq_class(prototype_members = ..)]` (compile time), or `class_install_prototype_members` (runtime)                                               |
+| a class value back as a handle                                                                                                                                                                                                             | `Class::from_def` (unsafe)                                                                                                                         |
+| the loaded dylib's resolved path (not the name JS imported it by), `None` if the host gave none. Its parent is where to resolve bundled resources. Call once in `module_init` and cache it; copy resources beside the dylib in production. | `module_path`                                                                                                                                      |
 
 ## 11. Host contract (outside this crate)
 
