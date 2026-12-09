@@ -54,9 +54,8 @@ impl<'cx> From<ZqCtx<'cx>> for ZqRawCtx {
 }
 
 impl<'cx> ZqCtx<'cx> {
-    /// Capture a wake handle for this context's event loop. Call on the JS
-    /// thread (inside a callback / job) and move the handle into whatever
-    /// thread or task produces the async result.
+    /// Mints this loop's wake token; call on the JS thread and move it to the
+    /// producer. Low-level: prefer `wake_channel`/`waker`.
     pub fn wake_handle(&self) -> ZqWakeHandle {
         let api = ZqApi::singleton();
         ZqWakeHandle::from_raw_parts(
@@ -66,19 +65,14 @@ impl<'cx> ZqCtx<'cx> {
         )
     }
 
-    /// Identity of the runtime this context belongs to — the same handle passed
-    /// to a module's runtime-finalize hook (`#[zq_module(finalize = ...)]`).
-    ///
-    /// Use [`ZqRuntime::id`] as a stable key for extension-owned per-runtime
-    /// state (e.g. a thread_local map): create the entry in the module `init`
-    /// hook and remove it in the `finalize` hook. Valid only inside a body /
-    /// init / finalize callback.
+    /// The same identity handle `runtime_finalize` receives; key per-runtime
+    /// state on [`ZqRuntime::id`]. Valid only inside a body/init/finalize call.
     pub fn runtime(&self) -> &ZqRuntime {
         let api = ZqApi::singleton();
         unsafe { &*(api.get_runtime)(self.raw) }
     }
 
-    /// Look up a property on the global object (`globalThis[name]`).
+    /// `globalThis[name]`.
     pub fn get_global_str(&self, name: &str) -> Result<ZqValue<'cx>, ZqError> {
         let api = ZqApi::singleton();
         ZqValue::from_raw_checked(unsafe {
@@ -86,8 +80,7 @@ impl<'cx> ZqCtx<'cx> {
         })
     }
 
-    /// Assign a property on the global object (`globalThis[name] = val`).
-    /// Returns whether the assignment applied (false on a silent no-op).
+    /// `globalThis[name] = val`; false on a silent no-op.
     pub fn set_global_str(
         &self,
         name: &str,
@@ -99,10 +92,7 @@ impl<'cx> ZqCtx<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
     }
 
-    /// Calls a JS function with `this` and arguments, returning its result.
-    ///
-    /// The host hands every argument (numbers included) to extension callbacks
-    /// as proper engine JSValues, so they are forwarded unchanged.
+    /// `target.call(this, ...args)`.
     pub fn call_function(
         &self,
         target: impl Into<ZqValue<'cx>>,
@@ -124,7 +114,7 @@ impl<'cx> ZqCtx<'cx> {
         ZqValue::from_raw_checked(unsafe { (api.call)(self.raw, &mut info) })
     }
 
-    /// Invoke `target` as a constructor: `new target(...args)`.
+    /// `new target(...args)`.
     pub fn call_constructor(
         &self,
         target: impl Into<ZqValue<'cx>>,
@@ -144,18 +134,13 @@ impl<'cx> ZqCtx<'cx> {
         ZqValue::from_raw_checked(unsafe { (api.construct)(self.raw, &mut info) })
     }
 
-    /// Register a global GC trace callback for values the extension holds
-    /// outside the GC heap (thread_locals, static natives). `cb` runs at every
-    /// GC and should `mark()` every such value via `ZqGcTraceCtx`.
-    ///
-    /// Typically called from the module `init` hook.
+    /// Trace hook for JS values outside the GC heap; `cb` marks them every
+    /// cycle. Typically registered in the module `init` hook.
     ///
     /// # Safety
     ///
-    /// `opaque` must point to valid extension state for the lifetime of the
-    /// registration, and `cb` must be a valid function pointer that can safely
-    /// access that state. The callback must not panic or perform any operation
-    /// that could invalidate the JS heap while tracing is active.
+    /// `opaque` must outlive the registration; `cb` must not panic or invalidate
+    /// the heap while tracing.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn gc_set_trace_func(
         &self,
@@ -167,7 +152,7 @@ impl<'cx> ZqCtx<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(()) }
     }
 
-    // ── class / instance helpers (requires GLOBAL_API) ──
+    // ── class / instance helpers ──
 
     pub fn register_class(&self, def: &ZqClassDef) -> Result<i32, ZqError> {
         let api = ZqApi::singleton();
@@ -175,30 +160,16 @@ impl<'cx> ZqCtx<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(r) }
     }
 
-    /// The prototype object of a registered class. `class_id` is what
-    /// [`register_class`] returned.
-    ///
-    /// Needed to add members to a class prototype at runtime — for a surface
-    /// whose names only exist at runtime, such as a reflection table. A class
-    /// whose members are all written in Rust should declare them with
-    /// `#[zq_method]` instead of reaching for this.
+    /// Prototype of the class `register_class` returned. For runtime-added
+    /// members; compile-time names belong in `#[zq_method]`.
     pub fn class_prototype(&self, class_id: i32) -> Result<ZqValue<'cx>, ZqError> {
         let api = ZqApi::singleton();
         ZqValue::from_raw_checked(unsafe { (api.class_prototype)(self.raw, class_id) })
     }
 
-    /// Install members on the prototype of a registered class.
-    ///
-    /// **This is the fallback.** A member whose name is known at compile time
-    /// belongs in `#[zq_method]`, or in a `#[zq_class(prototype_members = ..)]`
-    /// const table. Use this only for names that do not exist until the host
-    /// runs — a reflection table over a foreign API, a config file.
-    ///
-    /// **Every name must be new.** The host throws a `TypeError` naming the
-    /// member rather than replacing it, so a mistake is loud. That is also why
-    /// the declaration forms come first: they are installed while the class is
-    /// still being set up, so a collision refuses the whole class instead of
-    /// leaving the members listed before the offending one on the prototype.
+    /// Runtime member install: fallback for names that only exist at runtime.
+    /// Names must be new (`TypeError`, never replaced); the install is not
+    /// atomic, unlike the declarative forms (see [`crate::ZqMember`]).
     pub fn class_install_prototype_members(
         &self,
         class_id: i32,
@@ -206,9 +177,8 @@ impl<'cx> ZqCtx<'cx> {
     ) -> Result<(), ZqError> {
         let api = ZqApi::singleton();
 
-        // The wire form wants NUL-terminated names, and the members borrow
-        // theirs from the caller. NUL-terminate onto the stack: the host
-        // interns each name during the call, so nothing outlives it.
+        // The host interns names during the call, so these buffers need only
+        // outlive it.
         let mut names: Vec<CString> = Vec::with_capacity(members.len());
         let mut values: Vec<CString> = Vec::with_capacity(members.len());
         let mut defs: Vec<ZqMemberDef> = Vec::with_capacity(members.len());
@@ -241,8 +211,7 @@ impl<'cx> ZqCtx<'cx> {
     ) -> Result<ZqValue<'cx>, ZqError> {
         let api = ZqApi::singleton();
         let r = unsafe { (api.new_instance)(self.raw, def, payload) };
-        // The host reports "not a host-class instance" as raw `0`, distinct
-        // from the exception sentinel that `from_raw_checked` handles.
+        // Raw 0 means "allocation failed", distinct from the exception sentinel.
         if r == 0 {
             Err(ZqError)
         } else {
@@ -268,15 +237,9 @@ impl<'cx> ZqCtx<'cx> {
         }
     }
 
-    /// Call a JS callback whose throw cannot propagate — an event listener, a
-    /// promise reaction, a native emitter subscriber.
-    ///
-    /// Always leaves **no** exception on the context: on failure it takes the
-    /// pending exception and reports it (debug builds print it), so a throwing
-    /// listener degrades to a diagnostic instead of aborting the tick.
-    ///
-    /// Returns whether the callback threw. A non-callable `cb` is reported the
-    /// same way, so registering a non-function is loud rather than silent.
+    /// Event-listener variant: a throw cannot propagate, so it is cleared and
+    /// reported (debug prints it) and the tick continues. Returns whether the
+    /// callback threw; a non-callable `cb` is reported the same way.
     pub fn call_event_handler(
         &self,
         cb: impl Into<ZqValue<'cx>>,
@@ -302,9 +265,6 @@ impl<'cx> ZqCtx<'cx> {
         }
     }
 
-    /// Report a taken exception under debug builds instead of silently dropping
-    /// it. Event callbacks cannot propagate a throw, so this is the only
-    /// available diagnostic.
     #[cfg(debug_assertions)]
     fn print_cleared_exception(&self, label: &str, exc: ZqValue<'_>) {
         if exc.is_undefined() {
@@ -318,8 +278,7 @@ impl<'cx> ZqCtx<'cx> {
         eprintln!("[zapi:{label}] cleared {msg}");
     }
 
-    /// Report a problem that is not a pending exception (e.g. a non-callable
-    /// callback). Always visible: it means the extension is wired wrong.
+    /// Always visible: a non-callable callback means the extension is wired wrong.
     fn report_cleared_exception(&self, label: &str, msg: &str) {
         eprintln!("[zapi:{label}] {msg}");
     }

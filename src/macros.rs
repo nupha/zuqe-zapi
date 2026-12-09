@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2026 John Ray <996351336@qq.com>
 
-//! Procedural macros, re-exported from the paired `zuqe_zapi_macros` release
-//! (on by default; `default-features = false` drops the proc-macro dependency).
-//!
-//! They live in their own module so the `zq_*` names never collide with the
-//! runtime types in the crate root: `use zuqe_zapi::macros::{zq_function, zq_module};`.
+//! Re-exported from `zuqe_zapi_macros` (disable the `macros` feature to drop
+//! the dependency). A separate module keeps the `zq_*` names from colliding
+//! with the runtime types.
 
 pub use zuqe_zapi_macros::{
     ZqGcTrace, zq_class, zq_class_impl, zq_export, zq_function, zq_method, zq_module,

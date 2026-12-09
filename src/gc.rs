@@ -26,7 +26,6 @@ impl ZqGcTraceCtx {
         self.raw
     }
 
-    /// Reports `val` to the GC so its graph stays reachable during tracing.
     pub fn mark(&self, val: ZqRawValue) -> Result<(), ZqError> {
         let api = ZqApi::singleton();
         let r = unsafe { (api.gc_mark)(self.raw, val) };
@@ -86,10 +85,9 @@ impl<T: ZqGcTrace> ZqGcTrace for Vec<T> {
     }
 }
 
-/// A raw pointer is a **no-op**: the GC cannot follow it, and this impl exists
-/// only so payloads holding opaque `*mut c_void` (native handles, not JS
-/// values) satisfy `ZqGcTrace`. If the pointer is a `#[zq_class]` payload that
-/// itself holds JS values, trace them from that class's `gc_trace`, not here.
+/// No-op: the GC cannot follow a raw pointer. It exists so payloads holding
+/// native handles satisfy `ZqGcTrace`; JS values behind such a pointer must be
+/// traced by their owner.
 impl ZqGcTrace for *mut c_void {
     fn trace(&self, _ctx: &mut ZqGcTraceCtx) {}
 }

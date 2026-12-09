@@ -14,8 +14,7 @@ use crate::{
 
 use super::ZqValue;
 
-/// Kind of a JavaScript binary buffer (`ZQ_BUF_*`): an ArrayBuffer,
-/// SharedArrayBuffer, DataView, or typed array.
+/// A JavaScript binary buffer kind (`ZQ_BUF_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum ZqBufKind {
@@ -37,7 +36,6 @@ pub enum ZqBufKind {
 }
 
 impl ZqBufKind {
-    /// Decode a raw `ZQ_BUF_*` discriminant; `None` for `ZQ_BUF_NONE`/unknown.
     pub fn from_raw(kind: i32) -> Option<Self> {
         Some(match kind {
             ZQ_BUF_ARRAY_BUFFER => Self::ArrayBuffer,
@@ -64,17 +62,12 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Element types accepted by [`ZqValue::new_typed_array`].
-///
-/// Sealed: only the plain integer / float types below implement it, so the
-/// slice can always be reinterpreted as raw bytes without padding hazards.
-/// Bytes are host-native; on mainstream little-endian hosts this matches the
-/// layout JavaScript typed arrays use.
+/// Element types accepted by [`ZqValue::typed_array`]. Sealed to plain
+/// integer/float POD, so a slice can be reinterpreted as bytes with no padding
+/// hazard. Bytes are host-native.
 pub trait ZqTypedArrayElem: sealed::Sealed + Copy {
-    /// The typed array kind for this element type.
     const KIND: ZqBufKind;
 
-    /// Reinterpret the slice as raw bytes (no copy).
     #[inline]
     fn as_bytes(slice: &[Self]) -> &[u8] {
         // SAFETY: sealed impls are all integer/float POD with no padding
@@ -104,21 +97,16 @@ buf_elem!(f32, TypedArrayFloat32);
 buf_elem!(f64, TypedArrayFloat64);
 
 impl<'cx> ZqValue<'cx> {
-    /// Kind of this binary buffer, or `None` when it is not one.
-    ///
-    /// Reads the engine's class identity directly, unlike `constructor.name`,
-    /// so it cannot be spoofed by a redefined `constructor` property.
+    /// `None` when not a binary buffer. Uses the engine's class identity, so a
+    /// redefined `constructor` cannot spoof it.
     pub fn get_buf_type(&self, ctx: ZqCtx<'cx>) -> Result<Option<ZqBufKind>, ZqError> {
         let api = ZqApi::singleton();
         let kind = unsafe { (api.get_buf_type)(ctx.raw, self.raw) };
         Ok(ZqBufKind::from_raw(kind))
     }
 
-    /// Copy the raw bytes of this binary buffer (host byte order) into a `Vec`.
-    ///
-    /// Works for ArrayBuffer, SharedArrayBuffer, DataView and typed arrays.
-    /// Measure-then-copy: two FFI calls regardless of length. Errors when the
-    /// value is not a binary buffer.
+    /// Copies the bytes (host byte order) of any buffer kind; two FFI calls
+    /// (measure, copy). `Err` when not a binary buffer.
     pub fn buf_bytes(&self, ctx: ZqCtx<'cx>) -> Result<Vec<u8>, ZqError> {
         let api = ZqApi::singleton();
         let len = unsafe { (api.read_buf_bytes)(ctx.raw, self.raw, std::ptr::null_mut(), 0, 0) };
@@ -138,10 +126,8 @@ impl<'cx> ZqValue<'cx> {
         Ok(bytes)
     }
 
-    /// Create a binary buffer of `kind` by copying `bytes`.
-    ///
-    /// For typed arrays `bytes.len()` must be a multiple of the element size;
-    /// the host throws a `RangeError` otherwise.
+    /// Copies `bytes`. Typed arrays require a multiple of the element size
+    /// (`RangeError`).
     pub fn new_buf(
         ctx: ZqCtx<'cx>,
         kind: ZqBufKind,
@@ -153,13 +139,11 @@ impl<'cx> ZqValue<'cx> {
         })
     }
 
-    /// Create an `ArrayBuffer` by copying `bytes`.
     pub fn new_array_buffer(ctx: ZqCtx<'cx>, bytes: &[u8]) -> Result<ZqValue<'cx>, ZqError> {
         Self::new_buf(ctx, ZqBufKind::ArrayBuffer, bytes)
     }
 
-    /// Create a typed array by copying `data`; the element type `T` selects the
-    /// typed array class (e.g. `u8` → `Uint8Array`, `f32` → `Float32Array`).
+    /// `T` selects the class (`u8` → `Uint8Array`, ...).
     pub fn typed_array<T: ZqTypedArrayElem>(
         ctx: ZqCtx<'cx>,
         data: &[T],

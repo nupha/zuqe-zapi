@@ -9,12 +9,8 @@ use crate::{
 
 use super::{ZqPropertyDescriptor, ZqValue, ZqValueType};
 
-/// Turn a strict property read into an "absent or unusable" answer, dropping the
-/// exception the read left behind.
-///
-/// Every `get_*` accessor reports a throwing getter (or a wrong-typed value) as
-/// `Err` **with the JS exception still pending**. A caller that treats that as
-/// "not provided" must clear it, or the host's end-of-tick assertion fires.
+/// Drops the exception a failed get left pending; a caller that treats the
+/// failure as "absent" must clear it, or the host's end-of-tick assertion fires.
 fn clear_on_err<T>(cx: ZqCtx<'_>, r: Result<Option<T>, ZqError>) -> Option<T> {
     match r {
         Ok(v) => v,
@@ -26,7 +22,7 @@ fn clear_on_err<T>(cx: ZqCtx<'_>, r: Result<Option<T>, ZqError>) -> Option<T> {
 }
 
 impl<'cx> ZqValue<'cx> {
-    /// Get a property (works for objects, arrays, typed arrays, ...).
+    /// Works for objects, arrays, typed arrays, ...
     pub fn get_property(
         &self,
         ctx: ZqCtx<'cx>,
@@ -37,8 +33,7 @@ impl<'cx> ZqValue<'cx> {
         ZqValue::from_raw_checked(unsafe { (api.get_property)(ctx.raw, self.raw, key.raw()) })
     }
 
-    /// Get a property by UTF-8 key without allocating an intermediate JS
-    /// string (the host resolves the key to an interned atom).
+    /// UTF-8 key, interned on the host: no intermediate JS string.
     pub fn get_property_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Result<ZqValue<'cx>, ZqError> {
         let api = ZqApi::singleton();
         ZqValue::from_raw_checked(unsafe {
@@ -46,7 +41,6 @@ impl<'cx> ZqValue<'cx> {
         })
     }
 
-    /// Set a property.
     pub fn set_property(
         &self,
         ctx: ZqCtx<'cx>,
@@ -60,7 +54,6 @@ impl<'cx> ZqValue<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
     }
 
-    /// Set a property by UTF-8 key without allocating an intermediate JS string.
     pub fn set_property_str(
         &self,
         ctx: ZqCtx<'cx>,
@@ -75,7 +68,6 @@ impl<'cx> ZqValue<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
     }
 
-    /// Check whether a property exists.
     pub fn has_property(
         &self,
         ctx: ZqCtx<'cx>,
@@ -87,14 +79,13 @@ impl<'cx> ZqValue<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
     }
 
-    /// Check whether a property exists (UTF-8 key, no intermediate JS string).
     pub fn has_property_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Result<bool, ZqError> {
         let api = ZqApi::singleton();
         let r = unsafe { (api.has_property_str)(ctx.raw, self.raw, key.as_ptr(), key.len()) };
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
     }
 
-    /// Delete a property.
+    /// False when the property is non-configurable.
     pub fn del_property(
         &self,
         ctx: ZqCtx<'cx>,
@@ -106,16 +97,15 @@ impl<'cx> ZqValue<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
     }
 
-    /// Delete a property by UTF-8 key without allocating an intermediate JS string.
     pub fn del_property_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Result<bool, ZqError> {
         let api = ZqApi::singleton();
         let r = unsafe { (api.delete_property_str)(ctx.raw, self.raw, key.as_ptr(), key.len()) };
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
     }
 
-    // ── property definition (descriptor) ──
+    // ── property definition ──
 
-    /// Define `key` as a data property with attributes `flags` (`ZQ_PROP_*`).
+    /// Data property with `ZQ_PROP_*` attributes.
     pub fn define_property(
         &self,
         ctx: ZqCtx<'cx>,
@@ -130,7 +120,6 @@ impl<'cx> ZqValue<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(()) }
     }
 
-    /// Define a UTF-8-keyed data property with attributes `flags`.
     pub fn define_property_str(
         &self,
         ctx: ZqCtx<'cx>,
@@ -146,8 +135,7 @@ impl<'cx> ZqValue<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(()) }
     }
 
-    /// Define `key` as an accessor property. Pass `ZqValue::undefined()` for an
-    /// absent getter/setter.
+    /// Pass `ZqValue::undefined()` for an absent getter/setter.
     pub fn define_accessor(
         &self,
         ctx: ZqCtx<'cx>,
@@ -166,7 +154,6 @@ impl<'cx> ZqValue<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(()) }
     }
 
-    /// Define a UTF-8-keyed accessor property.
     pub fn define_accessor_str(
         &self,
         ctx: ZqCtx<'cx>,
@@ -194,27 +181,25 @@ impl<'cx> ZqValue<'cx> {
 
     // ── type predicates ──
 
-    /// `IsArray(self)` (honours Proxy).
+    /// Honours Proxy.
     pub fn is_array(&self, ctx: ZqCtx<'cx>) -> Result<bool, ZqError> {
         let api = ZqApi::singleton();
         let r = unsafe { (api.is_array)(ctx.raw, self.raw) };
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
     }
 
-    /// `IsCallable(self)`.
     pub fn is_callable(&self) -> bool {
         let api = ZqApi::singleton();
         unsafe { (api.is_callable)(self.raw) != 0 }
     }
 
-    /// Whether `self` has a `[[Construct]]` internal method.
+    /// Whether `self` has `[[Construct]]`.
     pub fn is_constructor(&self) -> bool {
         let api = ZqApi::singleton();
         unsafe { (api.is_constructor)(self.raw) != 0 }
     }
 
-    /// `self instanceof target` for an arbitrary constructor value (honours
-    /// `Symbol.hasInstance`).
+    /// Honours `Symbol.hasInstance`.
     pub fn is_instance_of(
         &self,
         ctx: ZqCtx<'cx>,
@@ -226,7 +211,7 @@ impl<'cx> ZqValue<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
     }
 
-    /// `self instanceof class` for a native class (honours `Symbol.hasInstance`).
+    /// Same, against a native class.
     pub fn is_instance_of_class<T>(
         &self,
         ctx: ZqCtx<'cx>,
@@ -239,7 +224,6 @@ impl<'cx> ZqValue<'cx> {
 
     // ── own property introspection ──
 
-    /// Read the own property descriptor of `self[key]`.
     pub fn own_property_descriptor(
         &self,
         ctx: ZqCtx<'cx>,
@@ -264,7 +248,6 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// Read the own property descriptor of `self[key]` by UTF-8 key.
     pub fn own_property_descriptor_str(
         &self,
         ctx: ZqCtx<'cx>,
@@ -296,8 +279,7 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// All own property keys as a fresh JS Array. `include_symbols` appends
-    /// symbol keys.
+    /// Fresh JS Array; `include_symbols` appends symbol keys.
     pub fn own_property_names(
         &self,
         ctx: ZqCtx<'cx>,
@@ -309,18 +291,8 @@ impl<'cx> ZqValue<'cx> {
         })
     }
 
-    /// This object's own enumerable string-keyed properties as `(key, value)`
-    /// pairs, in property order: `Object.entries`, as a host-side convenience.
-    ///
-    /// A convenience over [`own_property_names`][Self::own_property_names] plus
-    /// [`get_property_str`][Self::get_property_str]: the loop is host-side, so
-    /// there is no FFI entry for it and no ABI change. Reading a value that
-    /// throws (a getter that raises) propagates the error, exactly as the two
-    /// calls it is made of would.
-    ///
-    /// Symbol keys are not included, which is `Object.entries`' own rule: every
-    /// key here is a `String`, so a caller never has to branch on the key's
-    /// kind.
+    /// `Object.entries`: own enumerable string keys (no symbols), in order.
+    /// A throwing getter propagates.
     pub fn own_property_entries(
         &self,
         ctx: ZqCtx<'cx>,
@@ -337,7 +309,7 @@ impl<'cx> ZqValue<'cx> {
         Ok(entries)
     }
 
-    /// Get the array-like `length` (`LengthOfArrayLike`).
+    /// Array-like `length`; -1 from the host becomes `Err`.
     pub fn length(&self, ctx: ZqCtx<'cx>) -> Result<usize, ZqError> {
         let api = ZqApi::singleton();
         let len = unsafe { (api.get_length)(ctx.raw, self.raw) };
@@ -348,7 +320,7 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// Call the value as a function: `val(this, args...)`.
+    /// `val(this, args...)`.
     pub fn call(
         &self,
         ctx: ZqCtx<'cx>,
@@ -358,7 +330,6 @@ impl<'cx> ZqValue<'cx> {
         ctx.call_function(*self, this, args)
     }
 
-    /// Call the value as constructor
     pub fn call_constructor(
         &self,
         ctx: ZqCtx<'cx>,
@@ -367,7 +338,7 @@ impl<'cx> ZqValue<'cx> {
         ctx.call_constructor(*self, args)
     }
 
-    /// Invoke `self[method](...args)` with `self` as `this`.
+    /// `self[method](...args)` with `self` as `this`.
     pub fn invoke(
         &self,
         ctx: ZqCtx<'cx>,
@@ -388,7 +359,6 @@ impl<'cx> ZqValue<'cx> {
         })
     }
 
-    /// Invoke `self[method](...args)` by UTF-8 name with `self` as `this`.
     pub fn invoke_str(
         &self,
         ctx: ZqCtx<'cx>,
@@ -409,7 +379,7 @@ impl<'cx> ZqValue<'cx> {
         })
     }
 
-    /// `Array.prototype.push` — implemented as `arr.push(val)`.
+    /// `self.push(val)`.
     pub fn push(&self, ctx: ZqCtx<'cx>, val: impl Into<ZqValue<'cx>>) -> Result<usize, ZqError> {
         let r = self.invoke_str(ctx, "push", &[val.into()])?;
         r.to_i64(ctx).map(|n| n as usize)
@@ -417,12 +387,10 @@ impl<'cx> ZqValue<'cx> {
 
     // ── convenience sugar ──
 
-    /// Get `self[idx]` by integer index.
     pub fn get_index(&self, ctx: ZqCtx<'cx>, idx: u32) -> Result<ZqValue<'cx>, ZqError> {
         self.get_property(ctx, idx)
     }
 
-    /// Set `self[idx] = val` by integer index.
     pub fn set_index(
         &self,
         ctx: ZqCtx<'cx>,
@@ -432,7 +400,7 @@ impl<'cx> ZqValue<'cx> {
         self.set_property(ctx, idx, val)
     }
 
-    /// Get `self[key]` as a Rust `String`; `None` when absent or nullish.
+    /// `None` when absent or nullish.
     pub fn get_string(
         &self,
         ctx: ZqCtx<'cx>,
@@ -446,7 +414,6 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// Like [`get_string`](Self::get_string) with a UTF-8 key.
     pub fn get_string_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Result<Option<String>, ZqError> {
         let v = self.get_property_str(ctx, key)?;
         if v.is_nullish() {
@@ -456,7 +423,6 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// Get `self[key]` as an `f64`; `None` when absent or nullish.
     pub fn get_f64(
         &self,
         ctx: ZqCtx<'cx>,
@@ -470,7 +436,6 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// Like [`get_f64`](Self::get_f64) with a UTF-8 key.
     pub fn get_f64_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Result<Option<f64>, ZqError> {
         let v = self.get_property_str(ctx, key)?;
         if v.is_nullish() {
@@ -480,7 +445,6 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// Get `self[key]` as a `bool`; `None` when absent or nullish.
     pub fn get_bool(
         &self,
         ctx: ZqCtx<'cx>,
@@ -494,7 +458,6 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// Like [`get_bool`](Self::get_bool) with a UTF-8 key.
     pub fn get_bool_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Result<Option<bool>, ZqError> {
         let v = self.get_property_str(ctx, key)?;
         if v.is_nullish() {
@@ -504,8 +467,7 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// Get `self[key]` as an object; `None` when absent/nullish, error when the
-    /// property is not an object.
+    /// `None` when absent/nullish; `TypeError` when not an object.
     pub fn get_object(
         &self,
         ctx: ZqCtx<'cx>,
@@ -521,8 +483,6 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// Like [`get_object`](Self::get_object) with a UTF-8 key (no intermediate
-    /// JS string).
     pub fn get_object_str(
         &self,
         ctx: ZqCtx<'cx>,
@@ -538,8 +498,7 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// Get `self[key]` as an Array; `None` when absent/nullish, error when the
-    /// property is not an array.
+    /// `None` when absent/nullish; `TypeError` when not an array.
     pub fn get_array(
         &self,
         ctx: ZqCtx<'cx>,
@@ -555,7 +514,6 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// Like [`get_array`](Self::get_array) with a UTF-8 key.
     pub fn get_array_str(
         &self,
         ctx: ZqCtx<'cx>,
@@ -573,44 +531,33 @@ impl<'cx> ZqValue<'cx> {
 
     // ── exception-clearing variants for optional properties ──
     //
-    // Reading an *optional* option must never leave an exception behind: a
-    // throwing getter, or a value of the wrong type, would otherwise survive
-    // the call and trip the host's "call returned Ok but left an exception set"
-    // assertion (debug builds abort). Each `try_get_*` swallows the failure
-    // *and clears it*, so a caller that means "absent or unusable" can write
-    // `opts.try_get_object_str(cx, "clip")` and move on.
+    // These swallow the failure AND clear its exception, so "absent or
+    // unusable" cannot trip the host's pending-exception assertion later.
 
-    /// [`get_string`](Self::get_string) that clears the exception on failure.
     pub fn try_get_string(&self, ctx: ZqCtx<'cx>, key: impl Into<ZqValue<'cx>>) -> Option<String> {
         clear_on_err(ctx, self.get_string(ctx, key))
     }
 
-    /// [`get_string_str`](Self::get_string_str) that clears the exception on failure.
     pub fn try_get_string_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Option<String> {
         clear_on_err(ctx, self.get_string_str(ctx, key))
     }
 
-    /// [`get_f64`](Self::get_f64) that clears the exception on failure.
     pub fn try_get_f64(&self, ctx: ZqCtx<'cx>, key: impl Into<ZqValue<'cx>>) -> Option<f64> {
         clear_on_err(ctx, self.get_f64(ctx, key))
     }
 
-    /// [`get_f64_str`](Self::get_f64_str) that clears the exception on failure.
     pub fn try_get_f64_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Option<f64> {
         clear_on_err(ctx, self.get_f64_str(ctx, key))
     }
 
-    /// [`get_bool`](Self::get_bool) that clears the exception on failure.
     pub fn try_get_bool(&self, ctx: ZqCtx<'cx>, key: impl Into<ZqValue<'cx>>) -> Option<bool> {
         clear_on_err(ctx, self.get_bool(ctx, key))
     }
 
-    /// [`get_bool_str`](Self::get_bool_str) that clears the exception on failure.
     pub fn try_get_bool_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Option<bool> {
         clear_on_err(ctx, self.get_bool_str(ctx, key))
     }
 
-    /// [`get_object`](Self::get_object) that clears the exception on failure.
     pub fn try_get_object(
         &self,
         ctx: ZqCtx<'cx>,
@@ -619,12 +566,10 @@ impl<'cx> ZqValue<'cx> {
         clear_on_err(ctx, self.get_object(ctx, key))
     }
 
-    /// [`get_object_str`](Self::get_object_str) that clears the exception on failure.
     pub fn try_get_object_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Option<ZqValue<'cx>> {
         clear_on_err(ctx, self.get_object_str(ctx, key))
     }
 
-    /// [`get_array`](Self::get_array) that clears the exception on failure.
     pub fn try_get_array(
         &self,
         ctx: ZqCtx<'cx>,
@@ -633,20 +578,14 @@ impl<'cx> ZqValue<'cx> {
         clear_on_err(ctx, self.get_array(ctx, key))
     }
 
-    /// [`get_array_str`](Self::get_array_str) that clears the exception on failure.
     pub fn try_get_array_str(&self, ctx: ZqCtx<'cx>, key: &str) -> Option<ZqValue<'cx>> {
         clear_on_err(ctx, self.get_array_str(ctx, key))
     }
 
     // ── constrained reads ──
 
-    /// Get an optional string property constrained to `allowed`, throwing a
-    /// `RangeError` naming the property, the rejected value and the whole set
-    /// when it is present but not a member.
-    ///
-    /// `None` for an absent or nullish property; use for protocol enums, where
-    /// forwarding an unknown value is a protocol error at best and, for some
-    /// commands, fatal.
+    /// Optional string restricted to `allowed`; an unknown value is a
+    /// `RangeError` naming the property, the value and the set.
     pub fn get_enum(
         &self,
         ctx: ZqCtx<'cx>,
@@ -666,8 +605,7 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// `Some(self)` when this value is an object (not a callable), else `None`.
-    /// Cheaper than `get_object(ctx, key)` for an already-obtained value.
+    /// `Some(self)` when it is an object (not a callable).
     pub fn as_object(&self) -> Option<ZqValue<'cx>> {
         if self.kind() == ZqValueType::Object {
             Some(*self)
@@ -676,7 +614,6 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// `Some(self)` when this value is an Array, else `None`.
     pub fn as_array(&self, ctx: ZqCtx<'cx>) -> Result<Option<ZqValue<'cx>>, ZqError> {
         if self.is_array(ctx)? {
             Ok(Some(*self))
@@ -685,7 +622,6 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// `Some(self)` when this value is a callable, else `None`.
     pub fn as_function(&self) -> Option<ZqValue<'cx>> {
         if self.is_callable() {
             Some(*self)
@@ -694,7 +630,7 @@ impl<'cx> ZqValue<'cx> {
         }
     }
 
-    /// Set `key` to `val`, returning `self` for fluent chaining.
+    /// Sets `key` and returns `self` for chaining.
     pub fn with(
         &self,
         ctx: ZqCtx<'cx>,
@@ -705,7 +641,6 @@ impl<'cx> ZqValue<'cx> {
         Ok(self)
     }
 
-    /// Create an Array from any iterator of values.
     pub fn array_from_iter<I, T>(ctx: ZqCtx<'cx>, elements: I) -> Result<Self, ZqError>
     where
         I: IntoIterator<Item = T>,

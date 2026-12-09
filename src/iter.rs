@@ -5,28 +5,22 @@ use std::ffi::c_void;
 
 use crate::{ZqCtx, ZqError, ZqRawCtx, ZqRawValue, ZqValue, ffi::ZqApi};
 
-/// Result of fetching the next value from an async iterator.
+/// One poll of an async iterator.
 pub enum AsyncIterResult<'a> {
-    /// A value is ready to yield.
     Value(ZqValue<'a>),
-    /// No more data
     Done,
-    /// Data not ready, retry next tick.
+    /// Not ready; retry next tick (something must wake the loop).
     Wait,
 }
 
 pub trait ZqAsyncIterable {
     fn next<'a>(&mut self, ctx: ZqCtx<'a>) -> Result<AsyncIterResult<'a>, ZqError>;
 
-    /// Called when JS calls `return(value)`.
-    ///
-    /// Return `None` for the default `{value, done: true}`. Return
-    /// `Some(promise)` to settle `return()` with that Promise's outcome — await
-    /// an async cancel, or reject. The value must be a Promise.
+    /// JS `return(value)`. `None` gives the default `{value, done: true}`;
+    /// `Some(promise)` settles `return()` with it (async cancel).
     ///
     /// The iterator is released right after this returns (or once an in-flight
-    /// [`next`](Self::next) settles), so async work must not depend on its
-    /// state afterwards.
+    /// [`next`](Self::next) settles), so async work must not depend on it.
     fn on_return<'a>(
         &mut self,
         _ctx: ZqCtx<'a>,
@@ -37,14 +31,8 @@ pub trait ZqAsyncIterable {
 }
 
 impl<'cx> ZqCtx<'cx> {
-    /// Wraps `iter` as a JS async iterator.
-    ///
-    /// The engine owns it from here: `next` is polled on demand, [`return`] is
-    /// forwarded to [`ZqAsyncIterable::on_return`], and the Rust iterator is
-    /// dropped either on `return()` or when the JS object becomes unreachable
-    /// (GC) — never left to leak until runtime teardown.
-    ///
-    /// [`return`]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/AsyncIterator/return
+    /// The engine owns the iterator: polls `next`, forwards `return` to
+    /// [`ZqAsyncIterable::on_return`], and drops it on `return()` or GC.
     pub fn new_async_iterator<T: ZqAsyncIterable>(&self, iter: T) -> Result<ZqValue<'cx>, ZqError> {
         let api = ZqApi::singleton();
         let boxed = Box::new(iter);
@@ -78,10 +66,7 @@ extern "C" fn async_iter_next_trampoline<T: ZqAsyncIterable>(
         }
         Ok(AsyncIterResult::Done) => 1,
         Ok(AsyncIterResult::Wait) => 2,
-        Err(_) => {
-            // assert exception is set to current_exception
-            -1
-        }
+        Err(_) => -1,
     }
 }
 

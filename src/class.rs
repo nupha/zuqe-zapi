@@ -11,14 +11,10 @@ pub struct Class<'cx, T: 'cx> {
 }
 
 impl<'cx, T> Class<'cx, T> {
-    /// Wrap a raw `ZqClassDef` pointer.
-    ///
     /// # Safety
     ///
-    /// `def` must point to a `ZqClassDef` that stays valid for the lifetime of
-    /// the returned `Class` (in practice a `'static` class definition registered
-    /// by `#[zq_class]`). The pointer is never dereferenced here; callers pass it
-    /// back to the host, which assumes it refers to the class `T` denotes.
+    /// `def` must outlive the returned `Class` (in practice the `'static` def
+    /// `#[zq_class]` generates) and denote `T`.
     #[inline(always)]
     pub unsafe fn from_def(def: *const ZqClassDef) -> Self {
         Self {

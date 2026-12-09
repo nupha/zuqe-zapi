@@ -39,48 +39,34 @@ pub use {
     wake_channel::{ZqWakeSender, ZqWakeSyncSender, ZqWaker},
 };
 
-/// Procedural macros, re-exported from the paired `zuqe_zapi_macros` release
-/// (on by default; `default-features = false` drops the proc-macro dependency).
+/// Re-exported from the paired `zuqe_zapi_macros` release (disable the
+/// `macros` feature to drop the proc-macro dependency).
 #[cfg(feature = "macros")]
 pub mod macros;
 
-/// High-level helpers for the opaque runtime identity handle [`ZqRuntime`]
-/// (defined in `ffi`; kept out of the FFI layer, which stays pure ABI).
 impl ZqRuntime {
-    /// Stable identity of the runtime, usable as a key for extension-owned
-    /// per-runtime state (e.g. a thread_local map). Read-only: it only exposes
-    /// the handle's address, never dereferencing the runtime.
+    /// Stable identity for keying per-runtime state. Only the handle's address
+    /// is used, never the runtime itself.
     #[inline(always)]
     pub fn id(&self) -> usize {
         self as *const _ as usize
     }
 }
 
-/// Process-wide `ZqApi` singleton pointer, set once by [`__private::zapi_init`].
-///
-/// The host's function-pointer table is **process-global** — one table serves
-/// every runtime that imports the module (its entries are pure function
-/// pointers, and `const_values` are compile-time NaN-boxed handles) — so an
-/// `AtomicPtr` (not a thread-local) is what lets *any* thread observe the table
-/// after the first registration. Registration is first-wins; see `zapi_init`.
+/// The host table is process-global (pure function pointers and const handles),
+/// so an `AtomicPtr` lets any thread read it; first registration wins.
 pub(crate) static ZAPI_SINGLETON: std::sync::atomic::AtomicPtr<ZqApi> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 impl ZqApi {
-    /// The process-wide `ZqApi` singleton, established by
-    /// [`__private::zapi_init`] (the module entry `zq_module_register` runs it
-    /// before any body executes).
-    ///
-    /// The caller **must** have registered first — only use this inside a body /
-    /// module init. Using it beforehand is a programming error and aborts:
-    /// handing back a dangling reference would be undefined behaviour.
+    /// Only callable after registration (`zq_module_register` runs it); aborts
+    /// otherwise, because a dangling table reference would be UB.
     #[inline]
     pub fn singleton() -> &'static Self {
         use std::sync::atomic::Ordering;
         let api = ZAPI_SINGLETON.load(Ordering::Acquire);
         if api.is_null() {
-            // No host table yet: a body ran before `zq_module_register`. A
-            // dangling `&ZqApi` would be UB, so fail loudly instead.
+            // A body ran before registration; a dangling `&ZqApi` would be UB.
             eprintln!("zuqe_zapi: ZqApi::singleton() used before zapi_init");
             std::process::abort();
         }

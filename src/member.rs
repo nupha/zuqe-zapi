@@ -1,39 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2026 John Ray <996351336@qq.com>
 
-//! Members added to a class prototype at runtime.
-//!
-//! **This is the fallback, not the way to write it.** A member whose name is
-//! known when the extension compiles belongs in `#[zq_method]`, or in a
-//! `#[zq_class(prototype_members = ..)]` const table when the names come from
-//! data. Reach for this module only when the names genuinely do not exist until
-//! the host runs — a reflection table over a foreign API, a config file.
-//!
-//! Why the declaration forms come first: they are installed while the class is
-//! being set up, so a name that collides with something already there refuses
-//! the *whole class*. Installing at runtime can only refuse the call, which
-//! means members listed before the offending one are already on the prototype.
-//!
-//! **Every name must be new.** The host compares the table against what the
-//! class already has and throws a `TypeError` naming the member; it never
-//! overwrites. Picking the right names stays the caller's job, but a mistake is
-//! an error rather than a silent replacement.
+//! Runtime prototype members. Fallback only: compile-time names belong in
+//! `#[zq_method]` or a `prototype_members` table, where a collision refuses the
+//! whole class instead of failing mid-install. Collisions are never
+//! overwritten: the host throws a `TypeError` naming the member.
 
 use crate::ffi::{
     ZQ_MEMBER_BOOL, ZQ_MEMBER_FLOAT, ZQ_MEMBER_GETSET, ZQ_MEMBER_INT, ZQ_MEMBER_METHOD,
     ZQ_MEMBER_STR, ZQ_MEMBER_UNDEFINED, ZqBodyFn, ZqMemberDef,
 };
 
-/// Default property flags for an installed member: writable and configurable.
-///
-/// Configurable is what lets a later install replace this one. Non-enumerable,
-/// which is what a method or a constant should be.
+/// Writable and configurable, non-enumerable — what a method or constant wants.
 const DEFAULT_FLAGS: u32 = crate::ffi::ZQ_PROP_WRITABLE | crate::ffi::ZQ_PROP_CONFIGURABLE;
 
 /// The value of a constant member.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ZqMemberValue<'a> {
-    /// A method or accessor carries no value.
+    /// A method or accessor.
     None,
     Str(&'a str),
     Int(i64),
@@ -44,38 +28,21 @@ pub enum ZqMemberValue<'a> {
 /// One member to install on a class prototype.
 #[derive(Clone, Copy)]
 pub struct ZqMember<'a> {
-    /// The property name. Must be new on the class it is installed on: the
-    /// host throws a `TypeError` naming it rather than replacing anything.
+    /// Must be new on the class; a collision is a `TypeError`, never a replace.
     pub name: &'a str,
-    /// Function arity for a method. Advisory; JS does not enforce it.
+    /// Advisory; JS does not enforce it.
     pub arity: u8,
-    /// Dispatch value, yielded by `cc.magic()` in the body.
+    /// Read back as `cc.magic()` in the body.
     pub magic: i32,
-    /// `ZQ_PROP_*`. Written and overwritten by [`ZqMember::flags`].
+    /// `ZQ_PROP_*`
     pub flags: u32,
-    /// Method body.
     pub body: Option<ZqBodyFn>,
-    /// Accessor getter.
     pub get: Option<ZqBodyFn>,
-    /// Accessor setter.
     pub set: Option<ZqBodyFn>,
-    /// Constant value.
     pub value: ZqMemberValue<'a>,
 }
 
 impl<'a> ZqMember<'a> {
-    /// A method. `magic` is what the body reads back as `cc.magic()`.
-    ///
-    /// When every name shares one body, numbering by hand is the one place two
-    /// things can drift. Write the table yourself so `magic` is the index:
-    ///
-    /// ```ignore
-    /// let members: Vec<ZqMember> = names
-    ///     .iter()
-    ///     .enumerate()
-    ///     .map(|(i, n)| ZqMember::method(n, body, i as i32))
-    ///     .collect();
-    /// ```
     pub fn method(name: &'a str, body: ZqBodyFn, magic: i32) -> Self {
         Self {
             name,
@@ -89,8 +56,7 @@ impl<'a> ZqMember<'a> {
         }
     }
 
-    /// An accessor. Either half may be absent; both absent installs an empty
-    /// accessor, which is never what you want, so that is a debug assertion.
+    /// Either half may be absent; both absent is a debug assertion.
     pub fn accessor(name: &'a str, get: Option<ZqBodyFn>, set: Option<ZqBodyFn>) -> Self {
         debug_assert!(
             get.is_some() || set.is_some(),
@@ -108,27 +74,22 @@ impl<'a> ZqMember<'a> {
         }
     }
 
-    /// A constant string.
     pub fn const_str(name: &'a str, value: &'a str) -> Self {
         Self::constant(name, ZqMemberValue::Str(value))
     }
 
-    /// A constant integer.
     pub fn const_int(name: &'a str, value: i64) -> Self {
         Self::constant(name, ZqMemberValue::Int(value))
     }
 
-    /// A constant float.
     pub fn const_float(name: &'a str, value: f64) -> Self {
         Self::constant(name, ZqMemberValue::Float(value))
     }
 
-    /// A constant boolean.
     pub fn const_bool(name: &'a str, value: bool) -> Self {
         Self::constant(name, ZqMemberValue::Bool(value))
     }
 
-    /// A member whose value is `undefined`.
     pub fn constant(name: &'a str, value: ZqMemberValue<'a>) -> Self {
         Self {
             name,
@@ -142,28 +103,23 @@ impl<'a> ZqMember<'a> {
         }
     }
 
-    /// Overwrite the property flags.
     pub fn flags(mut self, flags: u32) -> Self {
         self.flags = flags;
         self
     }
 
-    /// Overwrite the declared arity.
     pub fn arity(mut self, arity: u8) -> Self {
         self.arity = arity;
         self
     }
 }
 
-/// The wire form. `name` and `str_val` point into buffers owned by the caller
-/// and must outlive the install call.
+/// `name` and `str_val` must outlive the install call.
 pub(crate) fn to_def(
     m: &ZqMember<'_>,
     name: *const core::ffi::c_char,
     str_val: *const core::ffi::c_char,
 ) -> ZqMemberDef {
-    // A member is a method when it carries a body, an accessor when it carries
-    // getter/setter halves, and a constant when it carries a value.
     let kind = match m.value {
         ZqMemberValue::None if m.body.is_some() => ZQ_MEMBER_METHOD,
         ZqMemberValue::None => ZQ_MEMBER_GETSET,
@@ -197,16 +153,12 @@ pub(crate) fn to_def(
     }
 }
 
-// ── the const-table form ──────────────────────────────────────────────────
+// ── const-table form ──
 //
-// `#[zq_class(prototype_members = ..)]` splices a `&'static [ZqMemberDef]`
-// into the class's entry array at compile time, so the members need const
-// constructors and a const conversion. Names come from `c"..."` because the
-// wire form is a NUL-terminated C string, and a `&str` cannot grow one in a
-// const context. The runtime API above takes a plain `&str` instead.
+// Names are `c"..."`: the wire form is NUL-terminated and a `&str` cannot grow
+// one in a const context.
 
 impl ZqMemberDef {
-    /// A method. `magic` is what the body reads back as `cc.magic()`.
     pub const fn method(
         name: &'static std::ffi::CStr,
         body: ZqBodyFn,
@@ -216,7 +168,6 @@ impl ZqMemberDef {
         Self::new(name, ZQ_MEMBER_METHOD).with_body(body, arity, magic)
     }
 
-    /// An accessor. Either half may be absent.
     pub const fn accessor(
         name: &'static std::ffi::CStr,
         get: Option<ZqBodyFn>,
@@ -230,7 +181,6 @@ impl ZqMemberDef {
         }
     }
 
-    /// A constant string.
     pub const fn const_str(name: &'static std::ffi::CStr, value: &'static std::ffi::CStr) -> Self {
         Self {
             str_val: value.as_ptr(),
@@ -238,7 +188,6 @@ impl ZqMemberDef {
         }
     }
 
-    /// A constant integer.
     pub const fn const_int(name: &'static std::ffi::CStr, value: i64) -> Self {
         Self {
             i64_val: value,
@@ -246,7 +195,6 @@ impl ZqMemberDef {
         }
     }
 
-    /// A constant float.
     pub const fn const_float(name: &'static std::ffi::CStr, value: f64) -> Self {
         Self {
             f64_val: value,
@@ -254,7 +202,6 @@ impl ZqMemberDef {
         }
     }
 
-    /// A constant boolean.
     pub const fn const_bool(name: &'static std::ffi::CStr, value: bool) -> Self {
         Self {
             u8_val: value as u8,
@@ -262,7 +209,6 @@ impl ZqMemberDef {
         }
     }
 
-    /// A member whose value is `undefined`.
     pub const fn undefined(name: &'static std::ffi::CStr) -> Self {
         Self::new(name, ZQ_MEMBER_UNDEFINED)
     }
@@ -296,7 +242,6 @@ impl ZqMemberDef {
         self
     }
 
-    /// The `ZqFieldDef` the host installs this member from.
     pub const fn to_field(&self) -> crate::ffi::ZqFieldDef {
         let kind = match self.kind {
             ZQ_MEMBER_METHOD => crate::ffi::ZQ_FIELD_FUNC,
@@ -327,7 +272,6 @@ impl ZqMemberDef {
     }
 }
 
-/// Convert a `ZqMemberDef` table into the `ZqFieldDef` array the host installs.
 /// `N` must be `members.len()`.
 pub const fn member_fields<const N: usize>(members: &[ZqMemberDef]) -> [crate::ffi::ZqFieldDef; N] {
     let mut out = [crate::ffi::ZqFieldDef::EMPTY; N];
@@ -356,14 +300,11 @@ mod tests {
         assert!(m.body.is_some());
         assert_eq!(m.magic, 7);
         assert_eq!(m.flags, DEFAULT_FLAGS);
-        // Configurable: a later install of the same name must be able to
-        // replace this one.
         assert_ne!(m.flags & crate::ffi::ZQ_PROP_CONFIGURABLE, 0);
     }
 
-    /// The wire kind is derived from what the member carries, not stored
-    /// separately: one accessor kind covers get-only, set-only and both, and
-    /// the host tells the halves apart by which pointer is non-null.
+    /// One accessor kind covers get-only, set-only and both; the host tells the
+    /// halves apart by which pointer is non-null.
     #[test]
     fn the_wire_kind_follows_what_the_member_carries() {
         let one_sided = to_def(
@@ -396,9 +337,6 @@ mod tests {
         }
     }
 
-    /// The const-table path the `#[zq_class(prototype_members = ..)]` macro
-    /// emits: a `&[ZqMemberDef]` becomes a `[ZqFieldDef; N]` at compile time,
-    /// in order, with the kind and payload carried across.
     #[test]
     fn member_fields_converts_a_const_table_in_order() {
         const MEMBERS: &[ZqMemberDef] = &[
