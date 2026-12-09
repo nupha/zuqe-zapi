@@ -7,10 +7,14 @@ use crate::ffi::ZqWakeHandleS;
 
 /// Thread-safe handle that wakes the JS event loop from any thread.
 ///
-/// Create during a callback (`ctx.wake_handle()`) and store it in the
-/// worker/async state that produces the result; call `wake()` after pushing
-/// the result so a parked event loop re-ticks immediately. Without this, a
-/// pure event-driven host (quantum poll off) would hang until some other
+/// **Prefer the primary path:** [`ZqCtx::wake_channel`](crate::ZqCtx::wake_channel) /
+/// [`ZqCtx::wake_sync_channel`](crate::ZqCtx::wake_sync_channel), which return a wake-aware
+/// sender + receiver so you never hand-roll wake-on-send/drop. Reach for `wake_handle()`
+/// only for advanced/custom-queue cases (your own queue flavor, or "wake without a message").
+///
+/// Create during a callback and store it in the worker/async state that produces the result;
+/// call `wake()` after pushing the result so a parked event loop re-ticks immediately.
+/// Without this, a pure event-driven host (quantum poll off) would hang until some other
 /// event happens to fire.
 ///
 /// Wake is idempotent and cheap: call it as often as you like, from any
@@ -29,14 +33,11 @@ use crate::ffi::ZqWakeHandleS;
 /// A wake *capability* is naturally shared, so there are exactly two
 /// supported ways to reach more than one waker:
 ///
-/// * [`ZqWakeHandle::share`] → `Arc<ZqWakeHandle>`, when your data path is not
-///   a zapi channel (your own queue, a flag behind a mutex, …);
-/// * clone a [`ZqWakeSender`](crate::ZqWakeSender) — the blessed carrier for
-///   the common "N producers → one event loop" case, because a channel is
-///   already the multi-producer thing.
+/// * [`ZqWakeHandle::share`] → `Arc<ZqWakeHandle>`, for the common case
+///   (several producers pushing into your own queue / flag);
+/// * move the handle into a single owner when only one producer exists.
 ///
-/// Rule of thumb: **one handle = one owner; to have several wakers, clone the
-/// sender (or `share()` the handle).**
+/// Rule of thumb: **one handle = one owner; to have several wakers, `share()` it.**
 #[derive(Debug)]
 pub struct ZqWakeHandle {
     raw: *mut ZqWakeHandleS,
@@ -79,9 +80,7 @@ impl ZqWakeHandle {
     /// Turn this exclusive token into a shared capability.
     ///
     /// This is the explicit spelling of "several producers may wake this
-    /// loop". Prefer cloning a [`ZqWakeSender`](crate::ZqWakeSender) when the
-    /// data path *is* a zapi channel; use this when it is not (your own
-    /// channel flavor, a shared queue, a flag the polling job re-reads).
+    /// loop" (for example several workers pushing into your own queue / flag).
     #[inline(always)]
     pub fn share(self) -> Arc<Self> {
         Arc::new(self)

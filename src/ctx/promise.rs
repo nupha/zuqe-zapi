@@ -13,8 +13,8 @@ use crate::{
     ZqError, ZqValue,
     ffi::{
         ZQ_JOB_PENDING, ZQ_JOB_REJECT, ZQ_JOB_RESOLVE, ZQ_PROMISE_KEEPALIVE_ALWAYS,
-        ZQ_PROMISE_KEEPALIVE_WHILE_OBSERVED, ZQ_SLOT_ABANDONED, ZQ_SLOT_VALUE, ZqApi,
-        ZqPromiseCapabilityS, ZqRawCtx, ZqRawValue, ZqResultSlotS,
+        ZQ_PROMISE_KEEPALIVE_WHILE_OBSERVED, ZQ_SLOT_ABANDONED, ZQ_SLOT_VALUE, ZqApi, ZqRawCtx,
+        ZqRawValue, ZqResultSlotS,
     },
 };
 
@@ -68,12 +68,9 @@ fn default_executors() -> &'static Mutex<HashMap<usize, ZqExecutor>> {
 /// |---|---|---|
 /// | `promise_threaded*` | a Promise | a blocking `FnOnce` on a fresh OS thread |
 /// | `promise_fut*` | a Promise | a `Future` driven by an async executor |
-/// | `spawn_*` (channel / event jobs) | *nothing* — a native handle | a long-lived job on the event loop |
 ///
-/// The `promise_` prefix is the JS-side contract, so it never mixes into the
-/// `spawn_*` family: those return a `ZqWakeSender`, and calling that a promise
-/// would be a lie. (`new_async_iterator` is the one exception: it also hands
-/// JS a deferred object, but it is an `AsyncIterable` rather than a Promise.)
+/// `new_async_iterator` is the one exception: it also hands JS a deferred
+/// object, but as an `AsyncIterable` rather than a Promise.
 ///
 /// Within `promise_fut*`, two optional suffixes in this fixed order:
 ///
@@ -127,53 +124,7 @@ impl<'cx> ZqCtx<'cx> {
     }
 }
 
-/// A PromiseCapability Record (ECMA-262 §27.5.1.1): a pending Promise plus its
-/// `[[Resolve]]` / `[[Reject]]` functions.
-///
-/// Crate-internal on purpose. An extension must never create a capability and
-/// settle it by hand: every Promise it hands to JS goes through an
-/// engine-owned constructor ([`ZqCtx::promise_threaded*`],
-/// [`ZqCtx::promise_fut*`], [`ZqCtx::promise_from_result_slot`],
-/// [`ZqCtx::promise_with_job`]), so settlement, liveness, and failure handling
-/// stay in the framework.
-#[deprecated]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ZqPromiseCapability<'cx> {
-    /// `[[Promise]]` — the newly created pending Promise.
-    pub promise: ZqValue<'cx>,
-    /// `[[Resolve]]` — call it to fulfill the promise.
-    pub resolve: ZqValue<'cx>,
-    /// `[[Reject]]` — call it to reject the promise.
-    pub reject: ZqValue<'cx>,
-}
-
 impl<'cx> ZqCtx<'cx> {
-    /// `NewPromiseCapability(%Promise%)`: a pending Promise plus its resolving
-    /// functions.
-    ///
-    /// Crate-internal on purpose: handing these out would let an extension
-    /// settle a Promise by hand, which is the framework logic this crate keeps
-    /// in the engine.
-    #[deprecated]
-    pub(crate) fn new_promise_capability(&self) -> Result<ZqPromiseCapability<'cx>, ZqError> {
-        let api = ZqApi::singleton();
-        let mut cap = ZqPromiseCapabilityS {
-            promise: 0,
-            resolve: 0,
-            reject: 0,
-        };
-        let r = unsafe { (api.new_promise_capability)(self.raw, &mut cap) };
-        if r < 0 {
-            Err(ZqError)
-        } else {
-            Ok(ZqPromiseCapability {
-                promise: ZqValue::from(cap.promise),
-                resolve: ZqValue::from(cap.resolve),
-                reject: ZqValue::from(cap.reject),
-            })
-        }
-    }
-
     /// Run an async [`Future`] and settle the returned Promise with its result.
     ///
     /// One function for every shape; all the knobs are parameters:
@@ -212,7 +163,7 @@ impl<'cx> ZqCtx<'cx> {
         let producer = slot.clone();
         spawn(Box::pin(async move {
             let r = fut.await.map_err(|e| e.to_string());
-            let _ = producer.commit_box(r);
+            let _ = producer.commit(r);
         }));
         self.promise_from_result_slot(slot, keep_alive, roots, move |cx, r: Result<T, String>| {
             match r {
@@ -406,27 +357,23 @@ unsafe extern "C" fn job_poll_drop(poll_data: *mut c_void) {
     }
 }
 ///
-/// Commit a value from any thread with [`commit_box`](Self::commit_box) (or
-/// `commit`/`try_commit` equivalents). Dropping the last handle without a
-/// commit wakes the parked loop so the engine-side Promise job can clean up
-/// (debug warning, no hang, no leak) — the engine is the single source of truth.
+/// Commit a value from any thread with [`commit`](Self::commit).
+/// Dropping the last handle without a commit wakes the parked loop so the engine-side
+/// Promise job can clean up (debug warning, no hang, no leak).
 pub struct ZqResultSlot<T: Send + 'static> {
     raw: *mut ZqResultSlotS,
     _marker: std::marker::PhantomData<T>,
 }
 
 unsafe impl<T: Send + 'static> Send for ZqResultSlot<T> {}
+unsafe impl<T: Send + 'static> Sync for ZqResultSlot<T> {}
 
 impl<T: Send + 'static> ZqResultSlot<T> {
     /// Commit a value into the slot (thread-safe). Wakes the parked loop.
-    /// Consumes the handle, whether the commit succeeds or not.
-    /// Returns `Err(value)` if the slot was already committed.
-    /// Commit a value into the slot (thread-safe). Wakes the parked loop.
     ///
-    /// Keeps the handle: use this when the same producer may commit more than
-    /// once (only the first commit is taken; later ones return `Err(value)`).
-    /// [`commit_box`](Self::commit_box) consumes the handle instead, which is
-    /// the right choice for a one-shot producer.
+    /// Returns `Err(value)` if the slot was already committed (slot refused ownership,
+    /// so the value is given back). The handle can be dropped after use; dropping the
+    /// last handle without a commit wakes the consumer so it can observe abandonment.
     pub fn commit(&self, value: T) -> Result<(), T> {
         let api = ZqApi::singleton();
         let payload = Box::into_raw(Box::new(value));
@@ -440,31 +387,7 @@ impl<T: Send + 'static> ZqResultSlot<T> {
         if r == 0 {
             Ok(())
         } else {
-            // The slot refused it (already committed) and did not take
-            // ownership, so the box is still ours.
-            Err(*unsafe { Box::from_raw(payload) })
-        }
-    }
-
-    pub fn commit_box(self, value: T) -> Result<(), T> {
-        let api = ZqApi::singleton();
-        let payload = Box::into_raw(Box::new(value));
-        let r = unsafe {
-            (api.result_slot_commit)(
-                self.raw,
-                payload.cast::<c_void>(),
-                Some(slot_payload_drop::<T>),
-            )
-        };
-        // One commit per handle: release it either way, so a producer that
-        // gives up cannot keep the job alive.
-        unsafe { (api.result_slot_drop)(self.raw) };
-        std::mem::forget(self);
-        if r == 0 {
-            Ok(())
-        } else {
-            // The slot refused it (already committed) and did not take
-            // ownership, so the box is still ours.
+            // Slot refused it and did not take ownership, so the box is still ours.
             Err(*unsafe { Box::from_raw(payload) })
         }
     }

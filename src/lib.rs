@@ -6,7 +6,6 @@
 extern crate self as zuqe_zapi;
 
 pub mod call_info;
-pub mod channel;
 pub mod class;
 pub mod ctx;
 pub mod error;
@@ -17,6 +16,7 @@ pub mod iter;
 pub mod json;
 pub mod member;
 pub mod value;
+mod wake_channel;
 
 // Internal module for proc-macro generated code.
 #[doc(hidden)]
@@ -25,7 +25,6 @@ pub mod __private;
 pub use {
     __private::module_path,
     call_info::ZqCallInfo,
-    channel::{ZqChannelPoll, ZqWakeSender, ZqWakeSyncSender},
     class::Class,
     ctx::{
         ZqCtx, ZqExecutor, ZqJob, ZqJobStep, ZqPoll, ZqPromiseKeepAlive, ZqResultSlot,
@@ -37,6 +36,7 @@ pub use {
     iter::{AsyncIterResult, ZqAsyncIterable},
     member::{ZqMember, ZqMemberValue},
     value::{ZqBufKind, ZqPropertyDescriptor, ZqTypedArrayElem, ZqValue, ZqValueType},
+    wake_channel::{ZqWakeSender, ZqWakeSyncSender, ZqWaker},
 };
 
 /// Procedural macros, re-exported from the paired `zuqe_zapi_macros` release

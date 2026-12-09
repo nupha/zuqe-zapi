@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_void};
 /// Meaning: memory layout and function pointer signatures of the `ZqApi` table
 /// and the shared structs. Changes to any of these affect the ABI version:
 /// `ZqApi`, `ZqModuleInfo`, `ZqClassDef`, `ZqFieldDef`, `ZqMemberDef`,
-/// `ZqCallInfoS`, `ZqPromiseCapabilityS`, `ZqPropertyDescriptorS`,
+/// `ZqCallInfoS`, `ZqPropertyDescriptorS`,
 /// `ZqWakeHandleS`, `ZqGcTraceCtxS`, `ZqRuntime`, `ZqRawCtxS`, and the
 /// `ZqBodyFn` / `ZqWorkFn` / `ZqConvertFn` / `ZqFieldValueFn` / `ZqGcTraceFn` /
 /// `ZqJobRunFn` / `ZqDropFn` / `ZqAsyncIterFetchFn` /
@@ -302,21 +302,6 @@ pub struct ZqCallInfoS {
 /// sees this bit clear — reserved for engines that later allow constructable
 /// host instances.
 pub const ZQ_CALL_FLAG_CONSTRUCTOR: i32 = 1 << 0;
-
-/// A PromiseCapability Record (ECMA-262 §27.5.1.1), filled by
-/// `new_promise_capability`.
-///
-/// Layout changes here affect `ZQ_ABI_VERSION`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct ZqPromiseCapabilityS {
-    /// `[[Promise]]` — the newly created pending Promise.
-    pub promise: ZqRawValue,
-    /// `[[Resolve]]` — the resolve function (call it to fulfill the promise).
-    pub resolve: ZqRawValue,
-    /// `[[Reject]]` — the reject function (call it to reject the promise).
-    pub reject: ZqRawValue,
-}
 
 /// `ZqPropertyDescriptorS.kind` — a data property (`value`).
 pub const ZQ_PROP_KIND_DATA: i32 = 0;
@@ -1042,10 +1027,9 @@ pub struct ZqApi {
     //   * `drop_waker` releases the token and must be called **exactly once**
     //     per mint — the token is *not* refcounted at the ABI level.
     //
-    // Sharing a wake capability is therefore a Rust-side concern, and it has
-    // exactly two spellings: `Arc<ZqWakeHandle>`, or (preferably, for
-    // "N producers → one loop") cloning a `ZqWakeSender`, which keeps one
-    // `Arc` internally. Never hand the same pointer to two owners.
+    // Sharing a wake capability is therefore a Rust-side concern: wrap the
+    // handle in `Arc<ZqWakeHandle>` (`ZqWakeHandle::share()`). Never hand the
+    // same pointer to two owners.
     /// Create an opaque waker bound to this context's event loop.
     /// Host-specific (event loop). See the contract note above.
     pub new_waker: unsafe extern "C" fn(env: ZqRawCtx) -> *mut ZqWakeHandleS,
@@ -1518,15 +1502,6 @@ pub struct ZqApi {
     ) -> i32,
 
     // ── promise ──
-    /// `NewPromiseCapability(%Promise%)`: create a pending Promise together with
-    /// its `[[Resolve]]` / `[[Reject]]` functions.
-    ///
-    /// ECMA-262: NewPromiseCapability (§27.5.1.5) / PromiseCapability Records
-    /// (§27.5.1.1). Settle the promise by calling `out.resolve` / `out.reject`
-    /// (via `call`); double-settle is a silent no-op.
-    /// Writes `*out` and returns 0, or -1 on error (exception sentinel).
-    pub new_promise_capability:
-        unsafe extern "C" fn(env: ZqRawCtx, out: *mut ZqPromiseCapabilityS) -> i32,
 
     // ── async iterator ──
     /// Create an async iterator with custom `return(value)` handling.

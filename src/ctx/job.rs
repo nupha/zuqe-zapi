@@ -12,7 +12,7 @@ impl<'cx> ZqCtx<'cx> {
     /// Register a job on the event loop: `job.run` runs once per event-loop
     /// tick until it returns [`ZqPoll::Done`]. Return [`ZqPoll::Again`] to
     /// stay registered (the loop parks until woken — pair with
-    /// `make_wake_channel` / `promise_fut*` so the wake actually arrives).
+    /// [`ZqCtx::wake_handle`] / `promise_fut*` so the wake actually arrives).
     /// Return [`ZqPoll::AgainNoHold`] for fire-and-forget jobs that must not
     /// keep the process alive.
     ///
@@ -30,34 +30,13 @@ impl<'cx> ZqCtx<'cx> {
         unsafe {
             (ZqApi::singleton().add_job)(
                 self.raw,
-                traced_job_run::<T>,
-                traced_job_drop::<T>,
+                job_run_trampoline::<T>,
+                job_drop_trampoline::<T>,
                 opaque,
                 roots.as_ptr(),
                 roots.len(),
             );
         }
-    }
-
-    /// Shortcut for [`ZqCtx::add_job`] over a plain polling closure.
-    pub fn add_job_no_gc<F>(&self, job: F)
-    where
-        F: FnMut(ZqCtx<'_>) -> ZqPoll + 'static,
-    {
-        /// Adapter turning a polling closure into a [`ZqJob`].
-        struct ClosureJob<F>(F);
-
-        impl<F> ZqJob for ClosureJob<F>
-        where
-            F: FnMut(ZqCtx<'_>) -> ZqPoll + 'static,
-        {
-            #[inline(always)]
-            fn run(&mut self, ctx: ZqCtx<'_>) -> ZqPoll {
-                (self.0)(ctx)
-            }
-        }
-
-        self.add_job(ClosureJob(job), &[]);
     }
 }
 
@@ -90,7 +69,7 @@ pub trait ZqJob {
 }
 
 /// Trampoline: host calls this per tick with the boxed job.
-unsafe extern "C" fn traced_job_run<T: ZqJob>(data: *mut c_void, raw_ctx: ZqRawCtx) -> i32 {
+unsafe extern "C" fn job_run_trampoline<T: ZqJob>(data: *mut c_void, raw_ctx: ZqRawCtx) -> i32 {
     let ctx = ZqCtx::from(raw_ctx);
     let poll = {
         let job = unsafe { &mut *(data as *mut T) };
@@ -105,6 +84,6 @@ unsafe extern "C" fn traced_job_run<T: ZqJob>(data: *mut c_void, raw_ctx: ZqRawC
 
 /// Trampoline: host calls this to release the boxed job when it leaves the
 /// queue, whether it ran to completion or was cancelled by runtime teardown.
-unsafe extern "C" fn traced_job_drop<T: ZqJob>(data: *mut c_void) {
+unsafe extern "C" fn job_drop_trampoline<T: ZqJob>(data: *mut c_void) {
     drop(unsafe { Box::from_raw(data as *mut T) });
 }
