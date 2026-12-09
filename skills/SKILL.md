@@ -480,8 +480,7 @@ JsDatabase::with_payload_mut(cc.this(), |p| {
 
 The borrow guard makes re-entry/allocation/`take_payload` during a borrow fail
 loudly in debug builds (and trace callbacks assert they do not observe a
-borrowed payload). `payload` / `payload_mut` remain available but are
-deprecated; prefer `with_payload` / `with_payload_mut`.
+borrowed payload).
 
 Any method may return a Promise - a method is not "sync" or "async", it just
 returns whatever the body returns (see 4.3).
@@ -602,30 +601,6 @@ called with new`); construction is `new Foo(...)` through `call`.
   the engine before the hook runs.
 - The hook returns whatever the call should produce; it may be a Promise like any
   other method.
-
-#### Historical note: `payload` / `payload_mut` (deprecated, `unsafe`)
-
-> Kept only for old code; may be removed. **Do not use it.**
-
-The old interface was `unsafe fn payload/payload_mut(ctx, val) -> Option<&T / &mut T>`:
-it presented the payload storage owned by a GC node as a long-lived Rust
-reference, and no signature can make that sound. The typical GC/aliasing traps:
-
-- **Borrow escape / re-entry across a JS call.** Calling JS while holding the
-  returned reference (e.g. `call_function`) can re-enter the same method and take
-  mutable access again — two aliasing `&mut` (UB).
-- **Repeated mutable borrows.** Two references from `payload_mut` can coexist,
-  violating exclusivity.
-- **UAF with `take_payload`.** Calling `take_payload` while the reference is alive
-  detaches and frees the payload; the reference dangles (use-after-free, UB).
-- **Aliasing with GC trace.** Allocating or collecting while holding `&mut` runs
-  the trace callback, which reads the same payload immutably — an alias to the
-  mutable reference (UB).
-
-The old interface is therefore `deprecated` and `unsafe`: even when the caller
-passes a correct instance, the signature cannot prevent the lifetime, re-entry and
-GC interleavings above. New code must use `with_payload` / `with_payload_mut`
-(closure scope + borrow guard).
 
 ### 4.2 Returning values
 
@@ -1408,7 +1383,7 @@ Key semantics:
 | need                                                                                                                                                                                                                                       | call                                                                                                                                                             |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | proc macros                                                                                                                                                                                                                                | `#[zq_module]`, `#[zq_function]`, `#[zq_export]`, `#[zq_class]`, `#[zq_class_impl]`, `#[zq_method]`, `#[zq_static_method]`, `#[derive(ZqGcTrace)]`               |
-| generated per class                                                                                                                                                                                                                        | `Cls::{class_def, register, register_id, new_instance, with_payload, with_payload_mut, take_payload}` (`payload`/`payload_mut` deprecated), plus `item`, `items` |
+| generated per class                                                                                                                                                                                                                        | `Cls::{class_def, register, register_id, new_instance, with_payload, with_payload_mut, take_payload}`, plus `item`, `items`                                        |
 | generated per `#[zq_function]`                                                                                                                                                                                                             | `f::{trampoline, call, item, items}`                                                                                                                             |
 | generated per `#[zq_export]`                                                                                                                                                                                                               | `f::{item, items}` (no trampoline/call - a value is built once, not called)                                                                                      |
 | a prototype whose members come from a table                                                                                                                                                                                                | `#[zq_class(prototype_members = ..)]` (compile time), or `class_install_prototype_members` (runtime)                                                             |
