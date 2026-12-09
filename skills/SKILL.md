@@ -412,6 +412,8 @@ Nothing allocates until the first `with`, so declaring several slots is free.
 
 ## 4. Code patterns
 
+> Topic: waking the engine when feeding async iterators (avoiding dead hangs), see [async-iterator-wake.md](./async-iterator-wake.md).
+
 ### 4.1 A class with state
 
 The payload struct holds native state. Access it through `with_payload` /
@@ -645,90 +647,120 @@ Ok(obj)
 
 ### 4.3 One-shot async work
 
-Any method that must not block the event loop returns a Promise.
-`promise_threaded` runs a blocking call on a fresh OS thread; `convert` runs back
-on the JS thread and builds the value.
+Any method that must not block the event loop returns a Promise. The current
+primitives are lower-level and explicit: **a result slot** carries one value
+across threads, and the engine owns the Promise/job/wake semantics.
+
+#### Result slot + worker thread (blocking work)
+
+This is the full "background thread does work, JS thread settles a Promise" path.
+Keep the logic inline so the wake/settle contract is visible (do not hide it
+behind a helper like `on_thread`).
 
 ```rust
 #[zq_method]
 fn readFile<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+    // 1) JS thread: validate args/this and copy out only Send data.
     let path = JsDatabase::with_payload(cc.this(), |p| p.path.clone())
-        .ok_or_else(|| ctx.throw_type("not a Database"))?; // own the data; JS values cannot cross
-    ctx.promise_threaded(
-        move || std::fs::read(&path).map_err(|e| e.to_string()),
-        |ctx, res| match res {
-            Ok(bytes) => ZqValue::typed_array(ctx, &bytes),
-            Err(e) => Err(ctx.throw_internal(&e)),
+        .ok_or_else(|| ctx.throw_type("not a Database"))?;
+
+    // 2) JS thread: create a result slot bound to this event loop.
+    let slot = ctx.new_result_slot::<Result<Vec<u8>, String>>()?;
+    let producer = slot.clone(); // commit handle for the worker thread
+
+    // 3) Worker thread: handle Rust data only; never touch ZqCtx/ZqValue.
+    std::thread::spawn(move || {
+        let r = std::fs::read(&path).map_err(|e| e.to_string());
+        // commit() stores the result and wakes the parked JS event loop.
+        let _ = producer.commit(r);
+    });
+
+    // 4) JS thread: hand the slot to the engine. convert runs on the JS thread.
+    ctx.promise_from_result_slot(
+        slot,
+        ZqPromiseKeepAlive::Always, // keep loop alive while waiting (or use WhileObserved)
+        &[],                        // JS roots used by convert; pass &[value] when needed
+        |cx, res| match res {
+            Ok(bytes) => ZqValue::typed_array(cx, &bytes),
+            Err(e) => Err(cx.throw_internal(&e)),
         },
     )
 }
 ```
 
-`work` runs on a fresh OS thread (`Send + 'static`) and `convert` on the JS
-thread. `Err` from `convert` rejects: a reported JS exception becomes the
-reason, otherwise `async work failed`. If the worker thread ends without
-delivering, the rejection is `async work dropped without a result` - forgetting
-to deliver cannot hang the loop.
+Key rules:
+- `ZqResultSlot::commit(value)` is thread-safe and wakes the parked loop.
+- `promise_from_result_slot(slot, keep_alive, roots, convert)` hands the slot to
+  the engine. `convert` runs on the JS thread; `Err` rejects (a pending JS
+  exception becomes the rejection reason, otherwise `async work failed`).
+- Dropping the **last** slot handle without committing also wakes the engine-side
+  job so it can observe abandonment instead of hanging forever (it rejects/ends;
+  debug builds warn). Do not leak slot handles.
+- `roots` are JS values `convert` will use later; pass `&[]` when none. The
+  engine marks roots until the job ends.
+- Move only Rust/`Send` data into the thread. Never move `ZqCtx`/`ZqValue`.
 
-**What keeps the process alive.** A Promise from `promise_threaded` /
-`promise_fut` holds the event loop while its work is outstanding - awaited or
-not. A job holds it only when it says so: `spawn_channel_job` and
-`ZqPoll::Again` hold, `spawn_event_job` and `ZqPoll::AgainNoHold` do not. Every
-producer must wake the loop when it delivers, or the loop stays parked with the
-work already done; `ZqWakeSender` gives that for free (4.4).
+#### Future on an executor you supply (`promise_fut`)
 
-**Async runtimes need an executor you supply.** `promise_fut` will not pick one -
-zapi does not know whether your code runs on tokio, async-std, smol, or something
-else, and hardcoding one would either force a dependency you do not use or break
-under the one you do. Name it once at module init:
+`promise_fut` is the single Future-shaped helper. It takes an explicit
+`ZqExecutor` or falls back to the executor registered for this runtime.
 
 ```rust
 #[zq_module(name = "myext", exports = [...])]
 fn module_init(ctx: &ZqCtx) -> Result<(), ZqError> {
-    ctx.set_default_executor(|fut| tokio::spawn(fut));
+    ctx.set_default_executor(|fut| { tokio::spawn(fut); });
     Ok(())
 }
 ```
 
-- The executor is a plain `fn` pointer (`ZqExecutor`) and cannot capture. Keep
-  your runtime in a `static` and submit from there.
-- First registration wins; a second call is ignored.
-- Calling `promise_fut*` with no executor throws `InternalError: no default
-executor: call ctx.set_default_executor() at module init`.
-- The future must be `Future<Output = T> + Send + 'static`, and `T` `Send +
-'static`: the work runs on the executor, never on the JS thread.
-
-If a global default does not suit you - it hides a dependency in ambient state,
-and different calls may legitimately need different executors - pass it per call
-instead, with no `module_init` step:
-
 ```rust
-ctx.promise_fut_on(work, |fut| tokio::spawn(fut), convert)
+// future returns Result<T, E>; Err rejects with E's Display
+let p = ctx.promise_fut(
+    ZqPromiseKeepAlive::Always,
+    async move { Ok::<_, String>(compute().await) },
+    None,   // Some(executor) to override per call
+    &[],    // roots used by convert
+    |cx, v| ZqValue::new_string(cx, &v),
+)?;
 ```
 
-| family                | JS gets                      | work runs on                                                                                                          |
-| --------------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `promise_threaded`    | Promise                      | a fresh OS thread                                                                                                     |
-| `promise_fut`         | Promise                      | the executor registered at init                                                                                       |
-| `promise_fut_on`      | Promise                      | an executor passed per call                                                                                           |
-| `promise_fut_result*` | Promise                      | as above; rejects with the error's `Display` (`_result` pins the error to `String`; `_result_on` takes any `Display`) |
-| `spawn_event_job`     | nothing; you keep the sender | event-loop job, does **not** hold the loop                                                                            |
-| `spawn_channel_job`   | nothing; you keep the sender | event-loop job, **holds** the loop                                                                                    |
-| `new_async_iterator`  | AsyncIterable                | polled by the consumer                                                                                                |
+Signature facts (match source): `promise_fut(keep_alive, fut, spawn: Option<ZqExecutor>, roots: &[ZqValue], convert)`.
+The future is `Future<Output = Result<T, E>> + Send + 'static`, `T/E: Send + 'static`,
+`E: Display`. `spawn` is `Option<fn(Pin<Box<dyn Future<Output=()> + Send>>)>`;
+`None` uses the default executor. First `set_default_executor` wins per runtime.
 
-For a shape the helpers do not cover - a promise settled from several places, or
-one you hand back through a class method - `new_promise_capability` returns a
-pending promise plus its `resolve` / `reject` functions; settle it by calling
-them on the JS thread. All three are real JS values: store their raw handles in
-a payload or in state and they need a mark like any other held JS value
-(chapter 8).
+#### Polling a slot/job yourself (`promise_with_job`)
+
+For "poll until ready" shapes (see `aike-gui/src/session.rs`):
+
+```rust
+let slot = ctx.new_result_slot::<Result<(), String>>()?;
+// producer thread: slot.commit(Ok(())) or slot.commit(Err(msg))
+ctx.promise_with_job(ZqPromiseKeepAlive::Always, &[], move |cx| match slot.try_take() {
+    ZqSlotTake::Value(Ok(())) => ZqJobStep::resolve(ZqValue::undefined()),
+    ZqSlotTake::Value(Err(msg)) => ZqJobStep::reject(
+        ZqValue::new_string(cx, &msg).unwrap_or_else(|_| ZqValue::undefined()),
+    ),
+    ZqSlotTake::Empty => ZqJobStep::Pending,
+    ZqSlotTake::Abandoned => ZqJobStep::reject(
+        ZqValue::new_string(cx, "abandoned").unwrap_or_else(|_| ZqValue::undefined()),
+    ),
+})
+```
+
+`promise_with_job` owns the Promise and the polling job; it returns
+`ZqJobStep::{Pending, resolve(v), reject(v)}`. Handle `Abandoned` (all producers
+dropped without commit) as a terminal error, not as `Pending`.
+
+**What keeps the process alive.** A Promise/slot job keeps the loop alive while
+waiting according to `ZqPromiseKeepAlive` (`Always` vs `WhileObserved`). A manual
+`ZqJob` holds the loop only while it returns `ZqPoll::Again`; `AgainNoHold` does
+not. Any parked wait needs a wake when state changes (next sections). For the async-iterator/feed-data deadlock case, see [async-iterator-wake.md](./async-iterator-wake.md).
 
 ### 4.4 Long-lived worker thread per instance
 
-`promise_threaded` starts a thread per _call_, which is wrong for an object with
-heavy state - a database handle, a parser, an engine. Building that state costs
-far more than any single call. So build it once on its own thread and let later
-calls post messages.
+One thread per *call* wastes startup on heavy state (DB handle, parser, engine).
+Build the state once on a dedicated worker thread and post messages to it.
 
 ```
 JS thread                            worker thread (one per instance)
@@ -738,123 +770,157 @@ await reply       <----------------   replies with Rust data only
 ```
 
 The worker never touches a JS value; the JS thread never touches the native
-objects. They exchange Rust data over one channel, and the reply is converted on
-the JS side.
-
-Wrap it so call sites do not repeat the plumbing:
+objects. They exchange Rust data. The reply is carried by a `ZqResultSlot` (it
+wakes the loop on `commit`).
 
 ```rust
 pub(crate) struct Worker {
-    tx: ZqWakeSender<Job>,
+    tx: ZqWakeSender<Job>, // wake-aware: send/drop wake the loop
+}
+
+enum Job {
+    Read { path: String, reply: ZqResultSlot<Result<Vec<u8>, String>> },
+    Shutdown,
 }
 
 impl Worker {
-    pub(crate) fn spawn() -> Self { /* channel + thread::spawn(worker_thread) */ }
+    pub(crate) fn spawn() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        // tx becomes a ZqWakeSender at the point you create it via ctx.wake_channel();
+        // for a worker started at module/instance init, keep the receiver on the worker
+        // and hand out clones of the wake sender.
+        /* thread::spawn(move || worker_loop(rx)); */
+        # let _ = rx;
+        # todo!()
+    }
 
-    /// Fire and forget.
-    pub(crate) fn try_send(&self, job: Job) -> bool { self.tx.send(job).is_ok() }
-
-    /// Send a job and await its reply as a Promise.
-    pub(crate) fn promise<'a, C>(&self, ctx: ZqCtx<'a>, job: Job, convert: C)
+    pub(crate) fn request_read<'a>(&self, ctx: ZqCtx<'a>, path: String)
         -> Result<ZqValue<'a>, ZqError>
-    where
-        C: for<'b> FnOnce(ZqCtx<'b>, Reply) -> Result<ZqValue<'b>, ZqError> + 'static,
-    { /* ctx.promise_threaded(blocking recv, convert) */ }
+    {
+        let slot = ctx.new_result_slot::<Result<Vec<u8>, String>>()?;
+        let reply = slot.clone();
+        self.tx.send(Job::Read { path, reply }).map_err(|_| ctx.throw_internal("worker gone"))?;
+        ctx.promise_from_result_slot(slot, ZqPromiseKeepAlive::Always, &[], |cx, res| match res {
+            Ok(bytes) => ZqValue::typed_array(cx, &bytes),
+            Err(e) => Err(cx.throw_internal(&e)),
+        })
+    }
 }
 ```
 
-Use `ZqWakeSender` (from `ctx.make_wake_channel`), never a bare `mpsc::Sender`:
-every send and every drop wakes the event loop, so a producer cannot forget to
-wake and strand the job waiting for its message. `Clone` is implemented for every
-`T` (it clones the sender and bumps the shared wake token), while the sender is
-`Send`/`Sync` exactly when the message type is `Send` - so give one clone to each
-producer thread.
+Use a wake-aware sender, never a bare `mpsc::Sender`:
+- `ZqWakeSender` (from `ctx.wake_channel()`) is unbounded, wakes on `send()` and
+  on `Drop`. Clone is cheap and means "shared wake capability" (no `T: Clone` bound).
+- `ZqWakeSyncSender` (from `ctx.wake_sync_channel(bound)`) is bounded; `send()`
+  blocks when full (backpressure), `try_send()` never blocks. Do not blocking-send
+  while holding a lock the JS side may need.
+- `ZqWaker` (from `ctx.waker()`) is for custom queues / "wake without message";
+  prefer `notify(|| mutate_state())` so mutation+wake cannot be split.
 
-The underlying `ZqWakeHandle` is deliberately **not** `Clone`: one token, one
-owner - a copied token would free the same host waker twice. Share the wake
-capability by cloning the `ZqWakeSender`, or by `ZqWakeHandle::share()` ->
-`Arc<ZqWakeHandle>` when your data path is not a zapi channel.
+The underlying `ZqWakeHandle` is deliberately **not** `Clone` (one token, one
+owner). Share by cloning `ZqWakeSender`/`ZqWakeSyncSender`/`ZqWaker`, or by
+`ZqWakeHandle::share() -> Arc<ZqWakeHandle>` for a custom queue.
 
-**Bound the queue yourself.** `make_wake_channel` is unbounded, so a slow consumer
-grows it without limit - and `ZqWakeSender` wraps only an unbounded `mpsc::Sender`
-(there is no bounded sender in this version). For backpressure keep your own
-`mpsc::sync_channel` and wake explicitly:
+**Bound the queue yourself when needed.** `wake_channel` is unbounded; a slow
+consumer can grow it without limit. For backpressure use `wake_sync_channel` or
+keep a bounded `std::sync::mpsc::sync_channel` and a shared wake handle:
 
 ```rust
 let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(64);
-let waker = ctx.wake_handle().share();   // Arc<ZqWakeHandle>: one clone per producer
+let waker = cx.wake_handle().share();   // Arc<ZqWakeHandle>
 std::thread::spawn(move || {
-    let job = Job::Read(/* ... */);
-    if tx.send(job).is_ok() {             // `send` blocks while full; `try_send` does not
-        waker.wake();
-    }
+    if tx.send(job).is_ok() { waker.wake(); }
 });
 ```
 
-### 4.5 Streaming callbacks to JS
+### 4.5 Streaming callbacks to JS (wake_channel + add_job)
 
-A promise answers one question and settles. This is the other shape: a
-subscription. Native code produces events whenever it likes and each goes to a JS
-callback.
+A promise settles once. A subscription delivers many events. The current shape is
+explicit: create a wake-aware channel, register a `ZqJob` that drains it on the JS
+thread, and keep the sender on the producer side.
 
 ```rust
-let tx = ctx.spawn_event_job("mylog", move |ctx, msg| {
-    ctx.call_event_handler(cb, ZqValue::undefined(), &[msg], "mylog");
-});
+use std::sync::mpsc::TryRecvError;
+use zuqe_zapi::*;
+
+struct LogJob {
+    rx: std::sync::mpsc::Receiver<String>,
+    cb: ZqRawValue,
+}
+
+impl ZqJob for LogJob {
+    fn run(&mut self, cx: ZqCtx<'_>) -> ZqPoll {
+        loop {
+            match self.rx.try_recv() {
+                Ok(msg) => {
+                    let Ok(text) = ZqValue::new_string(cx, &msg) else { continue; };
+                    let cb = ZqValue::from(self.cb);
+                    cx.call_event_handler(cb, ZqValue::undefined(), &[text], "myext.log");
+                }
+                Err(TryRecvError::Empty) => return ZqPoll::AgainNoHold, // idle listener: don't keep process alive
+                Err(TryRecvError::Disconnected) => return ZqPoll::Done,
+            }
+        }
+    }
+}
+
+#[zq_function(name = "onLog")]
+fn on_log<'a>(cx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+    let cb = cc.arg(0);
+    if !cb.is_callable() {
+        return Err(cx.throw_type("`listener` must be a function"));
+    }
+    let (tx, rx) = cx.wake_channel::<String>();
+    // store tx somewhere for producers; dropping tx wakes the job so it sees Disconnected.
+    cx.add_job(LogJob { rx, cb: cb.raw() }, &[cb.raw()]); // roots keep cb alive
+    Ok(ZqValue::undefined())
+}
 ```
 
-`spawn_event_job` registers the draining job and hands you a sender; every
-`send` wakes the loop, and the next tick then delivers **everything the channel
-holds** to your handler.
+- Use `call_event_handler`, not `call_function`. A listener throw is cleared and
+  reported, so one bad listener cannot abort the tick.
+- Validate callback args (`is_callable()`) at registration.
+- `ZqPoll::AgainNoHold` is for idle event listeners (process may exit). Use
+  `ZqPoll::Again` when the job represents work that must keep the loop alive.
+- Drain the whole channel per tick (`try_recv` loop) because wakes coalesce.
+- `add_job(job, roots)` takes raw JS roots the engine marks while the job lives.
+  Put every JS callback/handle the job may use into `roots`.
+- Re-registering must replace, not stack: keep the old sender/handle in state and
+  drop/replace it so the old job sees `Disconnected` and ends.
+- Prefer `wake_channel`/`wake_sync_channel` over bare channels so every send/drop
+  wakes the loop.
 
-|                      | `spawn_event_job`                | `spawn_channel_job`            |
-| -------------------- | -------------------------------- | ------------------------------ |
-| holds the event loop | **no**                           | yes                            |
-| drains               | the whole channel per tick       | one message per tick           |
-| models               | an event stream that may be idle | work that is genuinely pending |
+### 4.6 Async iterator (feed data without deadlock)
 
-A program whose only pending work is a registered listener must still be able to
-exit; a holding job never lets it. So use `spawn_event_job` for anything fed by
-events rather than by a request that will finish.
-
-- Use `call_event_handler`, not `call_function`. A listener's throw has nowhere
-  to go, and `call_event_handler` clears it and tells you it threw, so one bad
-  listener cannot abort the tick.
-- Register the job only when someone is listening.
-- **Validate the callback argument.** A stored non-function fails silently -
-  delivery drops every event with no diagnostic. Check `is_callable()` at
-  registration, where JS can still see the error.
-- **Re-registering must replace, not stack.** `onLog(cb)` twice must not deliver
-  each event to both callbacks. Keep the listener's task handle in your state and
-  abort the old one; dropping its sender disconnects the old job. Key the
-  replacement by whatever identifies the listener's target, or one target's
-  listener evicts another's.
-- If the callback handle came from JS and JS may drop it, keep it in a GC-traced
-  job payload (chapter 8).
-
-### 4.6 Async iterator
-
-For a stream of results - query rows, a directory walk - rather than one value.
-Materialising a large or open-ended set to return it as one array is wrong; an
-`AsyncIterable` lets `for await (... of ...)` pull one item at a time.
+For a stream of results (query rows, audio blocks, a directory walk) return an
+`AsyncIterable` so `for await (... of ...)` pulls one item at a time.
 
 ```rust
 impl ZqAsyncIterable for Scan {
     fn next<'a>(&mut self, ctx: ZqCtx<'a>) -> Result<AsyncIterResult<'a>, ZqError> {
-        match self.next_item() {
+        match self.try_next() {
             Some(v) => Ok(AsyncIterResult::Value(v)),
-            None => Ok(AsyncIterResult::Done),
+            None if self.done => Ok(AsyncIterResult::Done),
+            None => Ok(AsyncIterResult::Wait),
         }
     }
+
+    // Optional: JS `iter.return(value)`; return Some(Promise) to await async cleanup.
+    fn on_return<'a>(&mut self, _ctx: ZqCtx<'a>, _value: ZqValue<'a>)
+        -> Result<Option<ZqValue<'a>>, ZqError> { Ok(None) }
 }
 ctx.new_async_iterator(Scan { .. })
 ```
 
-- `Value` yield it, `Done` the stream finished, `Wait` nothing ready yet (the
-  consumer retries next tick - this is how a not-yet-ready source avoids
-  blocking).
-- `new_async_iterator` takes ownership: the value is dropped when the consumer
-  stops, including on an early `break`. Release anything native it holds there.
+- `Value` yields, `Done` finishes, `Wait` means "not ready now, poll again next tick".
+- **`Wait` is not a wake.** If data arrives from another thread, you must wake the
+  event loop when you enqueue it, or the iterator may never be polled again (dead
+  hang). Use `ZqWaker::notify(|| push...)` for custom queues, or `wake_channel`
+  when the consumer is a job. See [async-iterator-wake.md](./async-iterator-wake.md).
+- `new_async_iterator` takes ownership. The iterator is dropped on `return()`, on
+  consumer drop/GC, or after an in-flight next settles; release native resources
+  in `Drop`/`stop()` (idempotent).
+- Keep `next()` non-blocking. Never wait on a condvar/channel inside `next()`. 
 
 ### 4.7 Properties, accessors, and callbacks
 
@@ -1345,16 +1411,20 @@ impl ZqGcTrace for StreamJob {
 ```
 
 Three callbacks means three marks; the one you skip is the one that crashes. The
-payload reaches the queue through `ZqJob`, so both halves are yours:
+job holds JS handles, so declare them as `roots` when you queue it (the engine
+marks roots for the job's lifetime):
 
 ```rust
 impl ZqJob for StreamJob {
-    fn run(&mut self, _ctx: ZqCtx) -> ZqPoll { ZqPoll::Again }   // poll here
+    fn run(&mut self, _ctx: ZqCtx<'_>) -> ZqPoll { ZqPoll::Again }   // poll here
 }
 
 let job = StreamJob { on_partial: Some(cb), on_final: None, on_error: None };
-ctx.add_job(job);   // `add_job_no_gc` only when no field can hold a JS value
+let roots = [cb]; // every ZqRawValue the job may touch
+ctx.add_job(job, &roots);
 ```
+
+Pass `&[]` only when the job holds no JS values.
 
 **A `trace` body only marks.** It runs during collection, with the heap in an
 unknown state: do not allocate a JS value, call JS, lock anything, or panic -
@@ -1400,13 +1470,15 @@ confirm it does something:
 | `let _ =` on a fallible call                                          | error silently lost                                        | propagate with `?`; only `mark` in `trace`                             |
 | storing a `ZqCtx`                                                     | dangling context                                           | take it per tick                                                       |
 | sending a JS value to a worker thread                                 | engine data race                                           | convert on the JS thread                                               |
-| bare `mpsc::Sender` instead of `ZqWakeSender`                         | lost wakeup, loop parks forever                            | every send and drop must wake                                          |
-| unbounded queue, no backpressure                                      | silent memory growth                                       | bound it and count drops                                               |
+| `AsyncIterResult::Wait` / `ZqPoll::Again` but producer never wakes     | iterator/job hangs forever (engine parked)                 | wake on every state change: `ZqWaker::notify` / wake channel send+drop; see [async-iterator-wake.md](./async-iterator-wake.md) |
+| bare `mpsc::Sender` / custom queue without waker                      | lost wakeup, loop parks forever                            | use `wake_channel`/`wake_sync_channel`, or `cx.waker()` + `notify()`   |
+| finish/fail/stop mutates queue but does not wake                      | consumer stuck on last `Wait`/`Again`                      | wake on terminal transitions too; `ZqWaker`/wake sender Drop wakes      |
+| unbounded queue, no backpressure                                      | silent memory growth                                       | bound it (`wake_sync_channel` / bounded queue) and count drops         |
 | `null` treated as omitted                                             | wrong contract, silent default                             | only `undefined` is omitted                                            |
 | installing a member at runtime when the name is known at compile time | half-installed class, name in two places, magic in a third | declare it: `#[zq_method]`, else `#[zq_class(prototype_members = ..)]` |
 | implicit coercion or truncation                                       | wrong values, no error                                     | strict checks; `TypeError` vs `RangeError`                             |
-| a holding job for an event stream                                     | program never exits                                        | `spawn_event_job`                                                      |
-| listener registered twice                                             | every event delivered twice                                | replace and abort the old task                                         |
+| a keep-alive job for an idle event listener                           | program never exits                                        | return `ZqPoll::AgainNoHold` for idle listeners; `Again` only for real pending work |
+| listener registered twice                                             | every event delivered twice                                | replace and abort the old task / drop old sender                       |
 | callback argument not validated                                       | events silently dropped                                    | check `is_callable()` at registration                                  |
 | `ZqRuntimeState::with` re-entering the same slot                      | panic, by design                                           | do not call the same slot inside `f`                                   |
 | finalize hook calling a JS API                                        | crash at teardown                                          | drop state, do not trace it                                            |
@@ -1530,22 +1602,20 @@ taking a UTF-8 `&str` (no intermediate JS string).
 
 | need                                    | call                                                                                                                                                    |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| one result, a fresh OS thread           | `promise_threaded`, `promise_threaded_void`                                                                                                             |
-| one result, your async runtime          | `promise_fut`, `promise_fut_void`, `promise_fut_string`, `promise_fut_json`, `promise_fut_on`                                                           |
-| `Result` instead of a value             | `promise_fut_result`, `promise_fut_result_on`                                                                                                           |
-| name the executor once                  | `set_default_executor` (`ZqExecutor`)                                                                                                                   |
-| a promise you settle by hand            | `new_promise_capability` -> `ZqPromiseCapability { promise, resolve, reject }`                                                                          |
-| a persistent polling job                | `add_job` (`ZqJob`), `add_job_no_gc` -> `ZqPoll::{Done, Again, AgainNoHold}`; `Again` holds the loop (pair the job with a wake), `AgainNoHold` does not |
-| native -> JS messages                   | `make_wake_channel` -> `ZqWakeSender::send`; `ZqWakeHandle::{wake, share}`                                                                              |
-| drained messages, holds the loop        | `spawn_channel_job` -> `ZqChannelPoll::{Continue, Done}`                                                                                                |
-| an event stream, does not hold the loop | `spawn_event_job`                                                                                                                                       |
-| a pull-based stream                     | `new_async_iterator` (`ZqAsyncIterable`) -> `AsyncIterResult::{Value, Done, Wait}`                                                                      |
+| one result from a worker thread         | `new_result_slot()` + worker `slot.commit(v)` + `promise_from_result_slot(slot, keep_alive, roots, convert)` (see 4.3/4.4)                             |
+| one result from a Rust `Future`         | `promise_fut(keep_alive, fut, spawn: Option<ZqExecutor>, roots, convert)`; `spawn=None` uses default executor                                           |
+| name the executor once (per runtime)    | `set_default_executor(\|fut\| { runtime.spawn(fut); })` (`ZqExecutor = fn(Pin<Box<dyn Future<Output=()> + Send>>)`); first call wins                    |
+| poll/settle a Promise manually          | `promise_with_job(keep_alive, roots, poll)` where `poll: FnMut(ZqCtx) -> ZqJobStep`; `ZqJobStep::{Pending, resolve(v), reject(v)}`                      |
+| a persistent polling job                | `add_job(job, roots: &[ZqRawValue])` (`ZqJob::run -> ZqPoll::{Done, Again, AgainNoHold}`); `Again` keeps loop alive, `AgainNoHold` does not              |
+| wake-aware mpsc channel                 | `wake_channel::<T>() -> (ZqWakeSender<T>, Receiver<T>)` (unbounded) / `wake_sync_channel::<T>(bound)` (bounded, backpressure)                           |
+| wake without a message / custom queue   | `waker() -> ZqWaker` (`notify(|| mutate)`, `wake()`); or `wake_handle().share() -> Arc<ZqWakeHandle>`                                                  |
+| a pull-based stream                     | `new_async_iterator(iter)` (`ZqAsyncIterable::{next, on_return}`) -> `AsyncIterResult::{Value, Done, Wait}`                                             |
 
-A Promise from `promise_threaded` / `promise_fut` holds the loop until it
-settles - awaited or not. A job holds it only when it says so (`Again`,
-`spawn_channel_job`); `AgainNoHold` and `spawn_event_job` do not. JS always
-receives a real Promise: `await`, `.then`, `Promise.all` and a `try { } catch`
-around an `await` behave as they do for any other Promise.
+Key semantics:
+- `ZqResultSlot::commit` wakes the parked loop; dropping the last uncommitted slot also wakes so the engine can observe abandonment.
+- `ZqWakeSender/ZqWakeSyncSender` wake on successful send and on Drop. `ZqWaker::notify` ties mutation+wake together.
+- `AsyncIterResult::Wait` and `ZqPoll::Again/AgainNoHold` do **not** wake by themselves; a producer must wake after making progress. See [async-iterator-wake.md](./async-iterator-wake.md).
+- JS values used later must be rooted: pass as `roots` to `promise_*`/`add_job`, or keep in GC-traced state/payload.
 
 ### 10.10 Keeping JS values alive
 
@@ -1638,8 +1708,8 @@ zuqe_zapi = "0.6.0"
 //!   * native state lives in a class payload (traced) or in a `ZqRuntimeState`
 //!     slot — never in a bare `static` / `thread_local!`;
 //!   * every body returns `Err(ctx.throw_*)` instead of panicking;
-//!   * slow work leaves the JS thread (`promise_threaded` here;
-//!     `promise_fut`/`spawn_event_job` for an async runtime or a stream);
+//!   * slow work leaves the JS thread (result slot + worker thread here;
+//!     `promise_fut` for an async runtime, `wake_channel`+`add_job` for a stream);
 //!   * `finalize` only drops native state — it never calls a JS API.
 
 use zuqe_zapi::macros::{
@@ -1703,23 +1773,16 @@ impl Handle {
     #[zq_static_method(name = "open")]
     fn open<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
         let path = cc.arg_string(ctx, 0)?; // strict: a non-string is a TypeError
-        ctx.promise_threaded(
-            move || std::fs::read(&path).map(|bytes| (path, bytes.len())),
-            |ctx, res| match res {
-                Ok((path, size)) => Handle::new_instance(
-                    ctx,
-                    HandlePayload {
-                        path,
-                        tag: None,
-                    },
-                )
-                .map(|instance| {
-                    let _ = size;
-                    instance
-                }),
-                Err(e) => Err(ctx.throw_internal(&e.to_string())),
-            },
-        )
+        let slot = ctx.new_result_slot::<Result<String, String>>()?;
+        let producer = slot.clone();
+        std::thread::spawn(move || {
+            let r = std::fs::read(&path).map(|_| path).map_err(|e| e.to_string());
+            let _ = producer.commit(r);
+        });
+        ctx.promise_from_result_slot(slot, ZqPromiseKeepAlive::Always, &[], |ctx, res| match res {
+            Ok(path) => Handle::new_instance(ctx, HandlePayload { path, tag: None }),
+            Err(e) => Err(ctx.throw_internal(&e)),
+        })
     }
 
     /// A declared method. `magic` lets one body answer to several JS names.
@@ -1729,17 +1792,16 @@ impl Handle {
         let path = Handle::with_payload(cc.this(), |p| p.path.clone())
             .ok_or_else(|| ctx.throw_type("not a Handle"))?; // own the data: JS values must not cross threads
         let as_text = cc.magic() == 1;
-        ctx.promise_threaded(
-            move || std::fs::read(&path).map_err(|e| e.to_string()),
-            move |ctx, res| match res {
-                Ok(bytes) if as_text => ZqValue::new_string(
-                    ctx,
-                    &String::from_utf8_lossy(&bytes),
-                ),
-                Ok(bytes) => ZqValue::typed_array(ctx, &bytes),
-                Err(e) => Err(ctx.throw_internal(&e.to_string())),
-            },
-        )
+        let slot = ctx.new_result_slot::<Result<Vec<u8>, String>>()?;
+        let producer = slot.clone();
+        std::thread::spawn(move || {
+            let _ = producer.commit(std::fs::read(&path).map_err(|e| e.to_string()));
+        });
+        ctx.promise_from_result_slot(slot, ZqPromiseKeepAlive::Always, &[], move |ctx, res| match res {
+            Ok(bytes) if as_text => ZqValue::new_string(ctx, &String::from_utf8_lossy(&bytes)),
+            Ok(bytes) => ZqValue::typed_array(ctx, &bytes),
+            Err(e) => Err(ctx.throw_internal(&e)),
+        })
     }
 
     /// One property, both halves: `h.tag` and `h.tag = x`. A setter receives the
@@ -1794,8 +1856,9 @@ fn version<'a>(ctx: ZqCtx<'a>) -> Result<ZqValue<'a>, ZqError> {
     ZqValue::new_string(ctx, env!("CARGO_PKG_VERSION"))
 }
 
-/// Register an event listener. `spawn_event_job` does not hold the event loop,
-/// so a program whose only work is this listener can still exit.
+/// Register an event listener. Keep the callback in GC-traced runtime state.
+/// Real event delivery should use `wake_channel + add_job` (return `ZqPoll::AgainNoHold`
+/// for idle listeners) so producer threads wake the JS loop.
 #[zq_function(name = "onEvent")]
 fn on_event<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
     let cb = cc.arg(0);
