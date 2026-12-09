@@ -95,17 +95,16 @@ impl<T> ZqWakeSender<T> {
             waker: waker.share(),
         }
     }
-    /// Join an existing sharing group.
-    pub(crate) fn from_shared(tx: mpsc::Sender<T>, waker: Arc<ZqWakeHandle>) -> Self {
-        Self { tx, waker }
-    }
+
     /// Raw sender for async-signal-safe/manual-wake paths; a silent send can park the loop.
     pub fn tx(&self) -> &mpsc::Sender<T> {
         &self.tx
     }
+
     pub fn wake(&self) {
         self.waker.wake();
     }
+
     /// Send and wake. Never blocks (unbounded); fails only if receiver is gone.
     pub fn send(&self, value: T) -> Result<(), mpsc::SendError<T>> {
         let r = self.tx.send(value);
@@ -155,16 +154,16 @@ impl<T> ZqWakeSyncSender<T> {
             waker: waker.share(),
         }
     }
-    pub(crate) fn from_shared(tx: mpsc::SyncSender<T>, waker: Arc<ZqWakeHandle>) -> Self {
-        Self { tx, waker }
-    }
+
     /// Raw sender for manual-wake paths; a silent send can park the loop.
     pub fn tx(&self) -> &mpsc::SyncSender<T> {
         &self.tx
     }
+
     pub fn wake(&self) {
         self.waker.wake();
     }
+
     /// Blocking send (backpressure). Do NOT call while holding a lock the JS consumer may need.
     pub fn send(&self, value: T) -> Result<(), mpsc::SendError<T>> {
         let r = self.tx.send(value);
@@ -173,6 +172,7 @@ impl<T> ZqWakeSyncSender<T> {
         }
         r
     }
+
     /// Non-blocking send: wakes on success, returns `Full` when consumer is behind.
     pub fn try_send(&self, value: T) -> Result<(), mpsc::TrySendError<T>> {
         let r = self.tx.try_send(value);
