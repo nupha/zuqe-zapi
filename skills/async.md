@@ -30,23 +30,38 @@ Hard rules:
 
 ## Facility selection rules
 
+First decide the data shape:
+
+- **One-shot data/signal**: exactly one value, one completion, one error, or one
+  "ready" signal (submitted once).
+  - **First choice:** result slot (`new_result_slot` + `commit` +
+    `promise_from_result_slot` / `promise_with_job`). Simplest path, with
+    engine-owned wake/settle behavior.
+  - **Not a choice unless necessary:** `wake_channel`/`ZqWaker` feed. Do not use
+    them for one-shot data; they add queue/drain/lifecycle complexity that a
+    single result slot already solves.
+- **Continuous data/feed**: multiple values over time (a stream, chunks, events,
+  progress items), often consumed by callbacks or by an async iterator/generator
+  (`for await`).
+  - **First choice:** `wake_channel + add_job` for callback-push streams, or
+    `custom queue + ZqWaker + new_async_iterator` for pull/`for await` feeds.
+
 | You need | Use | Wake/settle behavior | Typical case |
 | --- | --- | --- | --- |
-| One background computation -> one Promise | `new_result_slot` + worker `commit` + `promise_from_result_slot` | `commit()` wakes; engine settles Promise; last-handle drop without commit wakes and abandons | blocking file decode / CPU work that must not block JS |
-| One Rust `Future` -> one Promise | `promise_fut(keep_alive, fut, spawn, roots, convert)` | executor runs future; result is delivered through slot/wake path; `convert` on JS thread | async runtime / network call |
-| Poll an external readiness source as a Promise | `promise_with_job(keep_alive, roots, poll)` | engine polls `ZqJobStep`; your producer must wake when it commits to the observed slot/state | "wait until ready/closed" state machine |
-| Producer pushes messages, JS drains callbacks | `wake_channel`/`wake_sync_channel` + `add_job` | sender wakes on `send()` and `Drop`; job drains with `try_recv()` and returns `Again`/`AgainNoHold` | device/audio/event callback pump |
-| Producer feeds a custom queue, JS pulls as `for await` | `waker()` + `ZqWaker::notify` + `new_async_iterator` | `notify()` mutates+wakes; iterator returns `Wait` when empty and is polled after wake | file/stream feed, pull-based async iterator |
+| One-shot result/signal -> one Promise | `new_result_slot` + producer `commit` + `promise_from_result_slot` | `commit()` wakes; engine settles Promise; last-handle drop without commit wakes and abandons | one blocking computation, one I/O result, one completion signal |
+| One-shot Rust `Future` -> one Promise | `promise_fut(keep_alive, fut, spawn, roots, convert)` | executor runs future; result is delivered through slot/wake path; `convert` on JS thread | one async runtime / network call |
+| One-shot Promise driven by polling/state machine | `promise_with_job(keep_alive, roots, poll)` | engine polls `ZqJobStep`; producer must wake when committing observed slot/state | "wait until ready/closed" |
+| Continuous/multiple messages -> JS callbacks | `wake_channel`/`wake_sync_channel` + `add_job` | sender wakes on `send()` and `Drop`; job drains with `try_recv()` and returns `Again`/`AgainNoHold` | device/audio/event callback pump |
+| Continuous/multiple values -> JS pulls (`for await`) | `waker()` + `ZqWaker::notify` + `new_async_iterator` | `notify()` mutates+wakes; iterator returns `Wait` when empty and is polled after wake | file/stream feed, pull-based async iterator/generator consumer |
 | Custom queue but need raw handle control | `wake_handle().share()` (`Arc<ZqWakeHandle>`) | call `wake()` after mutation; you own queue discipline | specialized multi-producer queue |
-| Idle listener should not keep process alive | job returns `ZqPoll::AgainNoHold` | loop can exit when only this job is pending | event subscription |
+| Idle listener should not keep process alive | job returns `ZqPoll::AgainNoHold` | loop can exit when only this job is pending | event subscription with no active work |
 | In-flight work must keep process alive | `ZqPromiseKeepAlive::Always` / `ZqPoll::Again` | prevents premature exit while work is pending | active request/worker reply |
 
 Quick decision:
-- Promise, one value: slot (`commit`) or `promise_fut`.
-- Promise, custom poll loop: `promise_with_job`.
-- Many values pushed to JS callbacks: `wake_channel` + `add_job`.
-- Many values pulled by JS (`AsyncIterable`): custom queue + `ZqWaker` + `new_async_iterator`.
-- Never bare `mpsc`/queue without wake.
+- One-shot value/signal (single completion): result slot (`commit`) or `promise_fut`; use `promise_with_job` only when polling is needed.
+- Continuous values/messages (stream/feed): `wake_channel + add_job` for callback push, or `ZqWaker + new_async_iterator` for pull/`for await`.
+- Do not use channel+waker for one-shot data when a result slot is enough.
+- Never use a bare `mpsc`/queue without wake.
 
 ## Pattern 1: one-shot background work (result slot)
 
