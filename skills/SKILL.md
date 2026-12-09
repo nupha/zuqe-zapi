@@ -412,7 +412,7 @@ Nothing allocates until the first `with`, so declaring several slots is free.
 
 ## 4. Code patterns
 
-> Topic: async code, data feed, and engine wake rules, see [async-guide.md](./async-guide.md).
+> Topic: async code, data feed, and engine wake rules, see [async.md](./async.md).
 
 ### 4.1 A class with state
 
@@ -653,7 +653,7 @@ when state becomes ready**.
 
 Use the dedicated guide for full patterns, case studies, and facility selection:
 
-- [async-guide.md](./async-guide.md) — how to write async zapi code (result slot
+- [async.md](./async.md) — how to write async zapi code (result slot
   one-shot, `promise_fut`, `promise_with_job`, `wake_channel + add_job`,
   async-iterator feed + `ZqWaker`), wake rules, and pitfalls.
 
@@ -1215,7 +1215,7 @@ confirm it does something:
 | `let _ =` on a fallible call                                          | error silently lost                                        | propagate with `?`; only `mark` in `trace`                             |
 | storing a `ZqCtx`                                                     | dangling context                                           | take it per tick                                                       |
 | sending a JS value to a worker thread                                 | engine data race                                           | convert on the JS thread                                               |
-| `AsyncIterResult::Wait` / `ZqPoll::Again` but producer never wakes     | iterator/job hangs forever (engine parked)                 | wake on every state change: `ZqWaker::notify` / wake channel send+drop; see [async-guide.md](./async-guide.md) |
+| `AsyncIterResult::Wait` / `ZqPoll::Again` but producer never wakes     | iterator/job hangs forever (engine parked)                 | wake on every state change: `ZqWaker::notify` / wake channel send+drop; see [async.md](./async.md) |
 | bare `mpsc::Sender` / custom queue without waker                      | lost wakeup, loop parks forever                            | use `wake_channel`/`wake_sync_channel`, or `cx.waker()` + `notify()`   |
 | finish/fail/stop mutates queue but does not wake                      | consumer stuck on last `Wait`/`Again`                      | wake on terminal transitions too; `ZqWaker`/wake sender Drop wakes      |
 | unbounded queue, no backpressure                                      | silent memory growth                                       | bound it (`wake_sync_channel` / bounded queue) and count drops         |
@@ -1359,7 +1359,7 @@ taking a UTF-8 `&str` (no intermediate JS string).
 Key semantics:
 - `ZqResultSlot::commit` wakes the parked loop; dropping the last uncommitted slot also wakes so the engine can observe abandonment.
 - `ZqWakeSender/ZqWakeSyncSender` wake on successful send and on Drop. `ZqWaker::notify` ties mutation+wake together.
-- `AsyncIterResult::Wait` and `ZqPoll::Again/AgainNoHold` do **not** wake by themselves; a producer must wake after making progress. See [async-guide.md](./async-guide.md).
+- `AsyncIterResult::Wait` and `ZqPoll::Again/AgainNoHold` do **not** wake by themselves; a producer must wake after making progress. See [async.md](./async.md).
 - JS values used later must be rooted: pass as `roots` to `promise_*`/`add_job`, or keep in GC-traced state/payload.
 
 ### 10.10 Keeping JS values alive
