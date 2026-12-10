@@ -105,21 +105,51 @@ impl<'cx> ZqCtx<'cx> {
             Some(spawn) => spawn,
             None => self.default_executor()?,
         };
-        let slot = self.new_result_slot()?;
-        let producer = slot.clone();
-        spawn(Box::pin(async move {
-            let r = fut.await.map_err(|e| e.to_string());
-            let _ = producer.commit(r);
-        }));
-        self.promise_from_result_slot(slot, keep_alive, roots, move |cx, r: Result<T, String>| {
-            match r {
+        let (promise, slot) = self.promise_with_result_slot(
+            keep_alive,
+            roots,
+            move |cx, r: Result<T, String>| match r {
                 Ok(v) => convert(cx, v),
                 Err(e) => Err(cx.throw_internal(&e)),
-            }
-        })
+            },
+        )?;
+        spawn(Box::pin(async move {
+            let r = fut.await.map_err(|e| e.to_string());
+            let _ = slot.commit(r);
+        }));
+        Ok(promise)
+    }
+
+    /// One-shot slot and the Promise it settles, in one step: the returned slot
+    /// commits `T` from any thread, and the engine resolves the Promise by
+    /// running `convert` on the JS thread. `Err` from `convert` rejects, and
+    /// `roots` stay marked until the job ends.
+    ///
+    /// Dropping the returned slot without a commit lets the engine see every
+    /// producer vanish and reject the Promise instead of parking the loop.
+    pub fn promise_with_result_slot<T, C>(
+        &self,
+        keep_alive: ZqPromiseKeepAlive,
+        roots: &[ZqValue<'cx>],
+        convert: C,
+    ) -> Result<(ZqValue<'cx>, ZqResultSlot<T>), ZqError>
+    where
+        T: Send + 'static,
+        C: for<'a> FnOnce(ZqCtx<'a>, T) -> Result<ZqValue<'a>, ZqError> + 'static,
+    {
+        let slot = self.new_result_slot::<T>()?;
+        let promise = self.promise_from_result_slot(slot.clone(), keep_alive, roots, convert)?;
+        Ok((promise, slot))
     }
 
     /// One-shot slot bound to this event loop; commit it from any thread.
+    ///
+    /// Prefer [`Self::promise_with_result_slot`] when the slot settles a
+    /// Promise; this stays for slots a job drives itself
+    /// ([`Self::promise_with_job`]) or an async iterator takes from.
+    #[deprecated(
+        note = "use ZqCtx::promise_with_result_slot for one-shot Promises; keep slots you drive yourself"
+    )]
     pub fn new_result_slot<T: Send + 'static>(&self) -> Result<ZqResultSlot<T>, ZqError> {
         let api = ZqApi::singleton();
         let raw = unsafe { (api.result_slot_new)(self.raw) };
@@ -135,6 +165,12 @@ impl<'cx> ZqCtx<'cx> {
 
     /// Promise settled by `slot`, which the engine polls; `roots` are JS values
     /// `convert` needs later and are marked until the job ends.
+    ///
+    /// Prefer [`Self::promise_with_result_slot`], which creates the slot and the
+    /// Promise together.
+    #[deprecated(
+        note = "use ZqCtx::promise_with_result_slot, which creates the slot and the Promise together"
+    )]
     pub fn promise_from_result_slot<T, C>(
         &self,
         slot: ZqResultSlot<T>,
@@ -154,7 +190,7 @@ impl<'cx> ZqCtx<'cx> {
                 keep_alive.as_raw(),
                 slot.raw,
                 slot_convert_trampoline::<T, C>,
-                slot_convert_drop::<T, C>,
+                slot_convert_drop::<C>,
                 data.cast::<c_void>(),
                 roots.as_ptr().cast::<ZqRawValue>(),
                 roots.len(),
@@ -251,12 +287,40 @@ unsafe extern "C" fn job_poll_drop(poll_data: *mut c_void) {
         drop(unsafe { Box::from_raw(poll_data as *mut ZapiJobState) });
     }
 }
+
+/// Outcome of [`ZqResultSlot::try_take`].
+pub enum ZqSlotTake<T> {
+    Value(T),
+    /// Nothing yet, but a producer is still alive.
+    Empty,
+    /// Every producer is gone without a commit: nothing will arrive.
+    Abandoned,
+}
+
 /// One-shot, thread-safe result slot. The engine's Promise job owns the consumer
 /// side; dropping the last handle without a commit wakes the loop so the job can
 /// observe abandonment instead of parking forever.
 pub struct ZqResultSlot<T: Send + 'static> {
     raw: *mut ZqResultSlotS,
     _marker: std::marker::PhantomData<T>,
+}
+
+impl<T: Send + 'static> Drop for ZqResultSlot<T> {
+    fn drop(&mut self) {
+        let api = ZqApi::singleton();
+        unsafe { (api.result_slot_drop)(self.raw) };
+    }
+}
+
+impl<T: Send + 'static> Clone for ZqResultSlot<T> {
+    fn clone(&self) -> Self {
+        let api = ZqApi::singleton();
+        let raw = unsafe { (api.result_slot_clone)(self.raw) };
+        Self {
+            raw,
+            _marker: std::marker::PhantomData,
+        }
+    }
 }
 
 unsafe impl<T: Send + 'static> Send for ZqResultSlot<T> {}
@@ -282,29 +346,7 @@ impl<T: Send + 'static> ZqResultSlot<T> {
             Err(*unsafe { Box::from_raw(payload) })
         }
     }
-}
 
-impl<T: Send + 'static> Clone for ZqResultSlot<T> {
-    fn clone(&self) -> Self {
-        let api = ZqApi::singleton();
-        let raw = unsafe { (api.result_slot_clone)(self.raw) };
-        Self {
-            raw,
-            _marker: std::marker::PhantomData,
-        }
-    }
-}
-
-/// Outcome of [`ZqResultSlot::try_take`].
-pub enum ZqSlotTake<T> {
-    Value(T),
-    /// Nothing yet, but a producer is still alive.
-    Empty,
-    /// Every producer is gone without a commit: nothing will arrive.
-    Abandoned,
-}
-
-impl<T: Send + 'static> ZqResultSlot<T> {
     /// Takes a committed value for a consumer that drives the slot itself (e.g.
     /// an async iterator) instead of handing it to a Promise job.
     pub fn try_take(&self) -> ZqSlotTake<T> {
@@ -321,22 +363,14 @@ impl<T: Send + 'static> ZqResultSlot<T> {
     }
 }
 
-impl<T: Send + 'static> Drop for ZqResultSlot<T> {
-    fn drop(&mut self) {
-        let api = ZqApi::singleton();
-        unsafe { (api.result_slot_drop)(self.raw) };
-    }
-}
-
 unsafe extern "C" fn slot_payload_drop<T: Send + 'static>(p: *mut c_void) {
     if !p.is_null() {
         drop(unsafe { Box::from_raw(p as *mut T) });
     }
 }
 
-unsafe extern "C" fn slot_convert_drop<T, C>(data: *mut c_void)
+unsafe extern "C" fn slot_convert_drop<C>(data: *mut c_void)
 where
-    T: 'static,
     C: 'static,
 {
     if !data.is_null() {

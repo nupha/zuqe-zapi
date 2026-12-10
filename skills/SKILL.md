@@ -666,7 +666,7 @@ Use the dedicated guide for patterns, case studies, and facility selection:
 
 Quick selection:
 
-- One result -> Promise: `new_result_slot()` + `commit()` + `promise_from_result_slot()` (worker thread only when work must leave JS thread).
+- One result -> Promise: `promise_with_result_slot()` then `commit()` the returned slot (worker thread only when work must leave JS thread).
 - Rust `Future` -> Promise: `promise_fut()` (`set_default_executor` once per runtime).
 - Promise driven by polling/state machine: `promise_with_job()` returning `ZqJobStep`.
 - Push messages to JS callbacks: `wake_channel()`/`wake_sync_channel()` + `add_job()`; drain with `try_recv()`.
@@ -1379,7 +1379,7 @@ taking a UTF-8 `&str` (no intermediate JS string).
 
 | need                                  | call                                                                                                                                        |
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --- | -------------------------------------------------------------------- |
-| one result from a worker thread       | `new_result_slot()` + worker `slot.commit(v)` + `promise_from_result_slot(slot, keep_alive, roots, convert)` (see 4.3/4.4)                  |
+| one result from a worker thread       | `promise_with_result_slot(keep_alive, roots, convert)` -> `(promise, slot)`; worker `slot.commit(v)` (see 4.3/4.4)                           |
 | one result from a Rust `Future`       | `promise_fut(keep_alive, fut, spawn: Option<ZqExecutor>, roots, convert)`; `spawn=None` uses default executor                               |
 | name the executor once (per runtime)  | `set_default_executor(\|fut\| { runtime.spawn(fut); })` (`ZqExecutor = fn(Pin<Box<dyn Future<Output=()> + Send>>)`); first call wins        |
 | poll/settle a Promise manually        | `promise_with_job(keep_alive, roots, poll)` where `poll: FnMut(ZqCtx) -> ZqJobStep`; `ZqJobStep::{Pending, resolve(v), reject(v)}`          |
@@ -1551,16 +1551,20 @@ impl Handle {
     #[zq_static_method(name = "open")]
     fn open<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
         let path = cc.arg_string(ctx, 0)?; // strict: a non-string is a TypeError
-        let slot = ctx.new_result_slot::<Result<String, String>>()?;
-        let producer = slot.clone();
+        let (promise, slot) =
+            ctx.promise_with_result_slot::<Result<String, String>, _>(
+                ZqPromiseKeepAlive::Always,
+                &[],
+                |ctx, res| match res {
+                    Ok(path) => Handle::new_instance(ctx, HandlePayload { path, tag: None }),
+                    Err(e) => Err(ctx.throw_internal(&e)),
+                },
+            )?;
         std::thread::spawn(move || {
             let r = std::fs::read(&path).map(|_| path).map_err(|e| e.to_string());
-            let _ = producer.commit(r);
+            let _ = slot.commit(r);
         });
-        ctx.promise_from_result_slot(slot, ZqPromiseKeepAlive::Always, &[], |ctx, res| match res {
-            Ok(path) => Handle::new_instance(ctx, HandlePayload { path, tag: None }),
-            Err(e) => Err(ctx.throw_internal(&e)),
-        })
+        Ok(promise)
     }
 
     /// A declared method. `magic` lets one body answer to several JS names.
@@ -1570,16 +1574,20 @@ impl Handle {
         let path = Handle::with_payload(cc.this(), |p| p.path.clone())
             .ok_or_else(|| ctx.throw_type("not a Handle"))?; // own the data: JS values must not cross threads
         let as_text = cc.magic() == 1;
-        let slot = ctx.new_result_slot::<Result<Vec<u8>, String>>()?;
-        let producer = slot.clone();
+        let (promise, slot) =
+            ctx.promise_with_result_slot::<Result<Vec<u8>, String>, _>(
+                ZqPromiseKeepAlive::Always,
+                &[],
+                move |ctx, res| match res {
+                    Ok(bytes) if as_text => ZqValue::new_string(ctx, &String::from_utf8_lossy(&bytes)),
+                    Ok(bytes) => ZqValue::typed_array(ctx, &bytes),
+                    Err(e) => Err(ctx.throw_internal(&e)),
+                },
+            )?;
         std::thread::spawn(move || {
-            let _ = producer.commit(std::fs::read(&path).map_err(|e| e.to_string()));
+            let _ = slot.commit(std::fs::read(&path).map_err(|e| e.to_string()));
         });
-        ctx.promise_from_result_slot(slot, ZqPromiseKeepAlive::Always, &[], move |ctx, res| match res {
-            Ok(bytes) if as_text => ZqValue::new_string(ctx, &String::from_utf8_lossy(&bytes)),
-            Ok(bytes) => ZqValue::typed_array(ctx, &bytes),
-            Err(e) => Err(ctx.throw_internal(&e)),
-        })
+        Ok(promise)
     }
 
     /// One property, both halves: `h.tag` and `h.tag = x`. A setter receives the

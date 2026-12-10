@@ -35,8 +35,8 @@ First decide the data shape:
 
 - **One-shot data/signal**: exactly one value, one completion, one error, or one
   "ready" signal (submitted once).
-  - **First choice:** result slot (`new_result_slot` + `commit` +
-    `promise_from_result_slot` / `promise_with_job`). Simplest path, with
+  - **First choice:** `promise_with_result_slot` + `commit` on its returned
+    slot (or `promise_with_job` when polling). Simplest path, with
     engine-owned wake/settle behavior.
   - **Not a choice unless necessary:** `wake_channel`/`ZqWaker` feed. Do not use
     them for one-shot data; they add queue/drain/lifecycle complexity that a
@@ -49,7 +49,7 @@ First decide the data shape:
 
 | You need                                             | Use                                                                | Wake/settle behavior                                                                                | Typical case                                                    |
 | ---------------------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| One-shot result/signal -> one Promise                | `new_result_slot` + producer `commit` + `promise_from_result_slot` | `commit()` wakes; engine settles Promise; last-handle drop without commit wakes and abandons        | one blocking computation, one I/O result, one completion signal |
+| One-shot result/signal -> one Promise                | `promise_with_result_slot` + producer `commit`                     | `commit()` wakes; engine settles Promise; last-handle drop without commit wakes and abandons        | one blocking computation, one I/O result, one completion signal |
 | One-shot Rust `Future` -> one Promise                | `promise_fut(keep_alive, fut, spawn, roots, convert)`              | executor runs future; result is delivered through slot/wake path; `convert` on JS thread            | one async runtime / network call                                |
 | One-shot Promise driven by polling/state machine     | `promise_with_job(keep_alive, roots, poll)`                        | engine polls `ZqJobStep`; producer must wake when committing observed slot/state                    | "wait until ready/closed"                                       |
 | Continuous/multiple messages -> JS callbacks         | `wake_channel`/`wake_sync_channel` + `add_job`                     | sender wakes on `send()` and `Drop`; job drains with `try_recv()` and returns `Again`/`AgainNoHold` | device/audio/event callback pump                                |
@@ -60,7 +60,7 @@ First decide the data shape:
 
 Quick decision:
 
-- One-shot value/signal (single completion): result slot (`commit`) or `promise_fut`; use `promise_with_job` only when polling is needed.
+- One-shot value/signal (single completion): `promise_with_result_slot` + `commit` on its returned slot, or `promise_fut`; use `promise_with_job` only when polling is needed.
 - Continuous values/messages (stream/feed): `wake_channel + add_job` for callback push, or `ZqWaker + new_async_iterator` for pull/`for await`.
 - Do not use channel+waker for one-shot data when a result slot is enough.
 - Never use a bare `mpsc`/queue without wake.
@@ -83,7 +83,7 @@ Common rules:
 - Move only owned Rust/`Send` data into background work; build JS values on the JS thread.
 - `ZqPromiseKeepAlive::Always` keeps the loop alive while waiting; `WhileObserved` allows idle exit when not observed.
 
-### 1.1 (first choice): result slot + `promise_from_result_slot`
+### 1.1 (first choice): result slot + `promise_with_result_slot`
 
 Use for one blocking computation/I/O or one completion signal. This is the
 simplest and preferred one-shot pattern.
@@ -95,26 +95,26 @@ fn readFile<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqErr
     let path = JsDatabase::with_payload(cc.this(), |p| p.path.clone())
         .ok_or_else(|| ctx.throw_type("not a Database"))?;
 
-    // JS thread: create slot bound to this event loop.
-    let slot = ctx.new_result_slot::<Result<Vec<u8>, String>>()?;
-    let producer = slot.clone();
+    // JS thread: create the result slot and the Promise together. The slot is
+    // bound to this event loop and can be committed from any thread.
+    let (promise, slot) =
+        ctx.promise_with_result_slot::<Result<Vec<u8>, String>, _>(
+            ZqPromiseKeepAlive::Always,
+            &[], // roots used by convert; pass JS values when convert needs them
+            |cx, res| match res {
+                Ok(bytes) => ZqValue::typed_array(cx, &bytes),
+                Err(e) => Err(cx.throw_internal(&e)),
+            },
+        )?;
 
     // Background work: Rust data only; never touch ZqCtx/ZqValue.
     std::thread::spawn(move || {
         let r = std::fs::read(&path).map_err(|e| e.to_string());
-        let _ = producer.commit(r); // stores result AND wakes parked loop
+        let _ = slot.commit(r); // stores result AND wakes parked loop
     });
 
     // JS thread: engine owns Promise settlement.
-    ctx.promise_from_result_slot(
-        slot,
-        ZqPromiseKeepAlive::Always,
-        &[], // roots used by convert; pass JS values when convert needs them
-        |cx, res| match res {
-            Ok(bytes) => ZqValue::typed_array(cx, &bytes),
-            Err(e) => Err(cx.throw_internal(&e)),
-        },
-    )
+    Ok(promise)
 }
 ```
 
@@ -124,6 +124,9 @@ Notes:
 - If the last slot handle is dropped without commit, the engine observes
   abandonment (no silent hang). Do not leak producers.
 - `convert` runs on the JS thread. `Err` rejects the Promise.
+- `promise_with_result_slot` replaces the deprecated `new_result_slot` +
+  `promise_from_result_slot` pair. `new_result_slot` remains only for slots a
+  `promise_with_job` poll or an async iterator drives itself.
 
 ### 1.2: one-shot Rust `Future` (`promise_fut`)
 
@@ -180,16 +183,21 @@ ctx.promise_with_job(ZqPromiseKeepAlive::Always, &[], move |cx| match slot.try_t
 `promise_with_job` owns the Promise and polling job. Return `ZqJobStep::Pending`
 while waiting. Treat `Abandoned` as terminal, not `Pending`.
 
+This is the remaining use of `new_result_slot` (deprecated for one-shot
+Promises): the job drives the slot itself, so the call site keeps one handle to
+poll and gives the producer another. The deprecation warning at such a call
+site is expected.
+
 ### 1.4: already-known one-shot result
 
 Use when the value is already available but the API shape is Promise. Create the
-slot, wire the Promise, then commit the value.
+slot and the Promise together, then commit the value.
 
 ```rust
-let slot = ctx.new_result_slot::<ZqRawValue>()?;
-let promise = ctx.promise_from_result_slot(slot.clone(), ZqPromiseKeepAlive::Always, &[], |_cx, raw| {
-    Ok(ZqValue::from(raw))
-})?;
+let (promise, slot) =
+    ctx.promise_with_result_slot::<ZqRawValue, _>(ZqPromiseKeepAlive::Always, &[], |_cx, raw| {
+        Ok(ZqValue::from(raw))
+    })?;
 let value = ZqValue::new_string(ctx, "ready")?;
 let _ = slot.commit(value.raw());
 Ok(promise)
@@ -294,7 +302,7 @@ also wake; `ZqWaker` drop wakes as a safety net.
 - **Missing roots**: callback/raw handle captured by job not passed to `add_job` roots
   or not GC-traced -> UAF/crash.
 - **Payload borrow across async setup**: a `with_payload*` closure that builds the
-  Promise/job (`promise_from_result_slot`, `promise_with_job`, `add_job`,
+  Promise/job (`promise_with_result_slot`, `promise_with_job`, `add_job`,
   `spawn_event_job`) or throws (`ctx.throw_*`) crosses a GC safepoint with the
   payload borrowed — debug abort, or an untraced handle in release. Fix: snapshot
   in the closure, then build the Promise outside (see SKILL.md §4.1).
