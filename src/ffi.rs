@@ -1145,4 +1145,13 @@ pub struct ZqApi {
         roots: *const ZqRawValue,
         roots_len: usize,
     ) -> ZqRawValue,
+
+    // ── event-loop poll hint ──
+    /// Advises the host of the earliest time this context needs to run again.
+    /// `ms` is a delay from now in milliseconds; the host parks the loop until
+    /// that deadline (or an earlier external wake) instead of sleeping forever.
+    /// Calling it multiple times in one tick keeps the earliest deadline. A job
+    /// that returns `ZqPoll::Again` without any wake source and without a hint
+    /// may park indefinitely.
+    pub set_poll_hint: unsafe extern "C" fn(env: ZqRawCtx, ms: u64),
 }

@@ -92,6 +92,15 @@ impl<'cx> ZqCtx<'cx> {
         if r < 0 { Err(ZqError) } else { Ok(r != 0) }
     }
 
+    /// Advises the host of the earliest time this context needs to run again.
+    /// `ms` is a delay from now in milliseconds; the host parks until that
+    /// deadline (or an earlier external wake). Call this when a job returns
+    /// [`ZqPoll::Again`] and needs to be polled again after a delay.
+    pub fn set_poll_hint(&self, ms: u64) {
+        let api = ZqApi::singleton();
+        unsafe { (api.set_poll_hint)(self.raw, ms) };
+    }
+
     /// `target.call(this, ...args)`.
     pub fn call_function(
         &self,
