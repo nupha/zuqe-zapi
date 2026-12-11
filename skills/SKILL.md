@@ -1,6 +1,6 @@
 ---
-name: write-zapi-extension-library
-description: How to write a zapi native extension library (cdylib) - project setup, the proc macros, the module init hook, classes and inheritance, every kind of function, argument validation, errors, binary data, async and thread jobs, threading, and GC tracing. Needs only the zuqe-zapi crate; includes a compilable starter template. Read before creating or modifying a zapi extension.
+name: zapi-write-extension-module
+description: How to write a zapi native extension module (cdylib) - project setup, the proc macros, the module init hook, classes and inheritance, every kind of function, argument validation, errors, binary data, async and thread jobs, threading, and GC tracing. Needs only the zuqe-zapi crate; includes a compilable starter template. Read before creating or modifying a zapi extension.
 ---
 
 # Writing a zapi extension
@@ -23,7 +23,7 @@ is public API - keep it stable, and mind the platform prefix (`lib` on
 Linux/macOS, none on Windows).
 
 `zuqe_zapi` declares the contract it speaks: `ffi::ZQ_ABI_VERSION` (binary
-layout) and `ffi::ZQ_API_VERSION` (capability tier), currently 3 and 2. A host
+layout) and `ffi::ZQ_API_VERSION` (capability tier), currently 4 and 1. A host
 accepts a window of its own; outside it the import is refused with a version
 mismatch. Which window, and the exact message, is host policy.
 
@@ -168,11 +168,11 @@ both can be in scope at once. Most extensions hand-write
 | `#[zq_module(name, version = "1.2.3", exports = [...], finalize = f)]` | one per module                                                                                                                                                                                                                                 | `fn module_init()` or `fn module_init(ctx: &ZqCtx) -> Result<(), ZqError>`                                |
 | `#[zq_function(name = "js", magic = N)]`                               | a free function                                                                                                                                                                                                                                | `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>`                            |
 | `#[zq_export(name = "js")]`                                            | a value computed at module load                                                                                                                                                                                                                | `fn f<'a>(ctx: ZqCtx<'a>) -> Result<ZqValue<'a>, ZqError>`                                                |
-| `#[zq_class(name = "Cls", payload = T, …)]`                            | a JS class; only `name` is required. `payload` omitted = a stateless class (chapter 4.1); optional extras: `payload_no_gc` (chapter 8), `extends` (4.1), `prototype_members` (4.7), `instance_call = path` (4.1, uncommon: callable instances) | on `struct Cls;`                                                                                          |
+| `#[zq_class(name = "Cls", payload = T, …)]`                            | a JS class; only `name` is required. `payload` omitted = a stateless class (chapter 5.1); optional extras: `payload_no_gc` (chapter 11), `extends` (5.1), `prototype_members` (5.2), `instance_call = path` (5.1, uncommon: callable instances) | on `struct Cls;`                                                                                          |
 | `#[zq_class_impl]`                                                     | the class body                                                                                                                                                                                                                                 | on the inherent `impl Cls`; holds `fn constructor`, `#[zq_method]`, `#[zq_static_method]`                 |
 | `#[zq_method(name = "...", get, set, magic = N)]`                      | an instance method (on the prototype)                                                                                                                                                                                                          | inside `#[zq_class_impl]`: `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>` |
 | `#[zq_static_method(name = "...", get, set, magic = N)]`               | a static method (on the constructor)                                                                                                                                                                                                           | same shape as `#[zq_method]`                                                                              |
-| `#[derive(ZqGcTrace)]`                                                 | mark every field of a payload struct                                                                                                                                                                                                           | on `struct Payload` (chapter 8)                                                                           |
+| `#[derive(ZqGcTrace)]`                                                 | mark every field of a payload struct                                                                                                                                                                                                           | on `struct Payload` (chapter 11)                                                                          |
 
 Rules:
 
@@ -214,77 +214,13 @@ fn module_init() {}
 ```
 
 A complete skeleton - Cargo.toml, `lib.rs`, `myext.d.ts`, and a smoke script - is in
-chapter 12; the sections below explain the pieces it uses.
+chapter 15; the sections below explain the pieces it uses.
 
 ### Module setup goes in the init hook
 
-Whatever the module must set up before any exported function runs goes in the
-function you annotate with `#[zq_module]`. Two signature forms, both always
-registered:
-
-- `fn module_init()` - a registered no-op; it is still called. Use it when there
-  is nothing to set up.
-- `fn module_init(ctx: &ZqCtx) -> Result<(), ZqError>` - real init logic. Note
-  the **reference**: the generated trampoline passes `&ctx`, not a `ZqCtx`.
-
-**When it runs.** During that module's evaluation, synchronously, on the JS
-thread. By then the host has already registered every exported class (a
-`#[zq_class]` export is registered in a pre-pass, so it exists before your hook),
-and it publishes the remaining exports right after the hook returns. So the hook
-runs before any exported function can be called, and before a `#[zq_export]`
-value is built - which makes it the place to prepare what those need.
-
-**How many times.** One call per module record:
-
-| situation                                                     | calls                                                                                                                                |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| one `import`, or many imports of the same file in one runtime | **1** - the cache is keyed by the canonical `file://` URL, so relative, absolute and symlinked spellings collapse to one record      |
-| the same file imported by two runtimes in one process         | **1 per runtime** - dlopen happens once, each runtime registers the library independently                                            |
-| a host that registers the same file twice by hand             | dlopen still happens once, but a second module record appears and imports resolve to the first - which hook ran becomes host-defined |
-
-"Once" therefore means **once per runtime**, not once per process and not once
-per `import` statement.
-
-**What belongs in it.** Anything that needs this runtime, done once, before the
-first call:
-
-```rust
-#[zq_module(name = "myext", exports = [new_element], finalize = finalize)]
-fn module_init(ctx: &ZqCtx) -> Result<(), ZqError> {
-    // 1. name the async executor if you use `promise_fut` (your runtime's spawn)
-    ctx.set_default_executor(spawn_on_my_runtime);
-
-    // 2. register internal classes, and install members whose names are data
-    let class_id = ctx.register_class(JsElement::class_def())?;
-    ctx.class_install_prototype_members(class_id, &[ZqMember::const_int("LIMIT", 7)])?;
-
-    // 3. seed per-runtime state, and remember where the library was loaded from
-    let dir = zuqe_zapi::module_path()
-        .and_then(|p| std::path::Path::new(p).parent().map(|d| d.to_path_buf()));
-    STATE.with(*ctx, |st| st.module_dir = dir); // `ZqCtx` is `Copy`
-    Ok(())
-}
-```
-
-(`STATE` is a `ZqRuntimeState` slot, chapter 3; `JsElement` an internal class,
-4.7.)
-
-Do **not** block in it: the hook sits inside module evaluation, so slow init
-delays the import. Start a thread, or install a job, and let the exported API
-report readiness.
-
-**If it returns `Err`.** The import fails, and the record is marked errored, so
-later imports in that runtime rethrow the same failure instead of retrying -
-while the classes registered in the pre-pass are already present. The host
-substitutes its own message for the failure (the zuqe engine:
-`InternalError: zapi module init failed`), so anything you threw inside the hook
-never reaches JS. A hook that cannot fail needs no recovery story; one that can
-leaves the runtime in a state neither side can clean up. Prefer moving fallible
-work into a function that runs on first use.
-
-The other common items: `set_default_executor` when you use `promise_fut` (4.3),
-an internal class you need but do not export (`ctx.register_class(...)`), and
-initial per-runtime state (chapter 3).
+The `#[zq_module]` entry point, its init hook, `exports`, `finalize`, and
+`module_path` are covered in chapter 6. In short: the hook runs once per runtime
+before any exported function, and only names in `exports` exist in JS.
 
 ### `magic`: one body, several JS names
 
@@ -303,18 +239,7 @@ fn commit_or_rollback<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<
 ```
 
 The same works on a free function; `exports` still lists it once and every
-stacked name is published:
-
-```rust
-#[zq_function(name = "version", magic = 0)]
-#[zq_function(name = "versionAlias", magic = 1)]
-fn version<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-    match cc.magic() {
-        0 => version_object(ctx),
-        _ => ZqValue::new_string(ctx, "alias"),
-    }
-}
-```
+stacked name is published (4.3).
 
 - Names must be unique within one stack; a duplicate is a compile error.
 - `magic` defaults to `0`.
@@ -417,11 +342,100 @@ fn module_init() {}
 
 Nothing allocates until the first `with`, so declaring several slots is free.
 
-## 4. Code patterns
+## 4. Defining a function
 
-> Topic: async code, data feed, and engine wake rules, see [async.md](./async.md).
+A free function is the simplest thing a module exports. Two macros cover the
+export itself: `#[zq_function]` for a callable, `#[zq_export]` for a value built
+once at module load. Every exported item is listed in
+`#[zq_module(exports = ...)]`; a function that is not listed does not exist in JS.
 
-### 4.1 A class with state
+### 4.1 A callable export (`#[zq_function]`)
+
+```rust
+use zuqe_zapi::macros::{zq_function, zq_module};
+use zuqe_zapi::{ZqCallInfo, ZqCtx, ZqError, ZqValue, ZqValueType};
+
+#[zq_function(name = "add")]
+fn add<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+    let a = cc.arg(0);
+    let b = cc.arg(1);
+    if a.kind() != ZqValueType::Number || b.kind() != ZqValueType::Number {
+        return Err(ctx.throw_type("`a` and `b` must be numbers"));
+    }
+    Ok(ZqValue::number(a.to_f64(ctx)? + b.to_f64(ctx)?))
+}
+
+#[zq_module(name = "myext", exports = [add])]
+fn module_init() {}
+```
+
+- The signature is fixed:
+  `fn f<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError>`.
+- `name` defaults to the Rust function name; `exports` must list the item or its
+  `item()` form in a table.
+- The body runs on the JS thread. `cc` is the only way to read arguments and
+  `this`; validate them (chapter 8).
+- The published function has `length` 0 — the macro has no arity attribute. Do
+  not rely on `fn.length`; validate what the script passes.
+- A panic in the body aborts the process. Return `Err(ctx.throw_*)` (chapter 9).
+
+The macro also generates:
+
+- `add::call(ctx, cc)` — runs this body directly from Rust;
+- `add::trampoline()` — the C ABI body, for `ZqValue::new_function` when the
+  function must be attached to an object (chapter 7.2);
+- `add::item()` / `add::items()` — the `ZqFieldDef`(s) for a table `exports`.
+
+### 4.2 A value export (`#[zq_export]`)
+
+```rust
+#[zq_export(name = "VERSION")]
+fn version<'a>(ctx: ZqCtx<'a>) -> Result<ZqValue<'a>, ZqError> {
+    ZqValue::new_string(ctx, env!("CARGO_PKG_VERSION"))
+}
+```
+
+`#[zq_export]` exports a value, not a generated function: the body takes only
+`ctx`, runs once when the module namespace is created after the init hook, and
+every import of the module sees the same value. The body itself is not callable
+from JS; the exported binding holds whatever value it returned.
+
+It generates `item()` / `items()` for `exports`; there is no `call` or
+`trampoline`, because a value is built once rather than called.
+
+### 4.3 Several JS names for one body (`magic`)
+
+Stack `#[zq_function]` attributes on one Rust function. Each name becomes a
+separate export, and `cc.magic()` tells the body which one was called:
+
+```rust
+#[zq_function(name = "version", magic = 0)]
+#[zq_function(name = "versionAlias", magic = 1)]
+fn version<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+    match cc.magic() {
+        0 => version_object(ctx),
+        _ => ZqValue::new_string(ctx, "alias"),
+    }
+}
+```
+
+Names in one stack must be unique; a duplicate is a compile error. Use this only
+when the names really are the same operation. The same idea works for methods.
+
+### 4.4 Internal Rust helpers
+
+Only names in `exports` exist in JS. A plain Rust helper with no macro is
+internal: exported bodies can call it, scripts cannot.
+
+## 5. Defining a class
+
+A class is a pair: `#[zq_class]` declares it on a marker struct, and
+`#[zq_class_impl]` holds its constructor and members. This chapter covers the
+class itself: payloads, construction, inheritance, callable instances, and
+prototype members. Member-level patterns (value returns, accessors, callbacks)
+are in chapter 7.
+
+### 5.1 A class with state
 
 The payload struct holds native state. Access it through `with_payload` /
 `with_payload_mut`, which take a closure and keep the borrow scoped to that
@@ -434,7 +448,7 @@ pub(crate) struct DbPayload {
 }
 
 // `payload_no_gc` is an optimization, not a default. Add it only when no field
-// can hold a JS value; unsure? leave it off (chapter 8).
+// can hold a JS value; unsure? leave it off (chapter 11).
 #[zq_class(name = "Database", payload = DbPayload, payload_no_gc)]
 pub struct JsDatabase;
 
@@ -504,7 +518,7 @@ the rule still holds.
 - not re-enter the module (no callback, getter or job that can run your code).
 
 Any method may return a Promise - a method is not "sync" or "async", it just
-returns whatever the body returns (see 4.3).
+returns whatever the body returns (see 7.4).
 
 - **A class can be stateless.** `#[zq_class(name = "Marker")]` with no `payload`
   generates a one-argument `Marker::new_instance(ctx)`; the constructor builds
@@ -623,155 +637,7 @@ called with new`); construction is `new Foo(...)` through `call`.
 - The hook returns whatever the call should produce; it may be a Promise like any
   other method.
 
-### 4.2 Returning values
-
-| JS value                | how                                                                            |
-| ----------------------- | ------------------------------------------------------------------------------ |
-| `undefined`             | `Ok(ZqValue::undefined())`                                                     |
-| `null`                  | `ZqValue::null()`                                                              |
-| `true` / `false`        | `ZqValue::bool(b)`                                                             |
-| number                  | `ZqValue::number(1.5)` or `ZqValue::int32(1)`                                  |
-| string                  | `ZqValue::new_string(ctx, "hi")?`                                              |
-| object                  | `ZqValue::new_object(ctx)?`                                                    |
-| object with a prototype | `ZqValue::new_object_with_proto(ctx, proto)?`                                  |
-| array                   | `ZqValue::new_array(ctx, &[a, b])?`                                            |
-| bytes                   | `ZqValue::typed_array(ctx, &data)?` (chapter 4.8)                              |
-| `Error`                 | `ZqValue::new_error(ctx, ZqErrorType::Type, "msg")?` then `ctx.throw_value(e)` |
-| a native function       | `ZqValue::new_function(ctx, item::trampoline(), "name", magic)?`               |
-
-Filling an object:
-
-```rust
-let obj = ZqValue::new_object(ctx)?;
-obj.set_property_str(ctx, "size", ZqValue::number(meta.len() as f64))?;
-obj.set_property_str(ctx, "name", ZqValue::new_string(ctx, &p.path)?)?;
-Ok(obj)
-```
-
-### 4.3 Async code (data submit, wake, communication)
-
-"Async" here means JavaScript async semantics, not only background threads. It
-includes Promises (resolve/reject), event-loop jobs, microtasks, generators/async
-iterators (`for await`), timers, polling/waiting state machines, and
-callback-driven streams. Some flows complete on the JS thread; others wait for
-I/O, an executor, or another thread.
-
-The contract is the same in all cases: **produce Rust data, convert/settle on the
-JS thread, and if the engine may be parked, wake it when state becomes ready**.
-
-Use the dedicated guide for patterns, case studies, and facility selection:
-
-- [async.md](./async.md) — Promise/slot, `promise_fut`, `promise_with_job`,
-  `wake_channel + add_job`, async-iterator feed + `ZqWaker`, wake rules, pitfalls.
-
-Quick selection:
-
-- One result -> Promise: `promise_with_result_slot()` then `commit()` the returned slot (worker thread only when work must leave JS thread).
-- Rust `Future` -> Promise: `promise_fut()` (`set_default_executor` once per runtime).
-- Promise driven by polling/state machine: `promise_with_job()` returning `ZqJobStep`.
-- Push messages to JS callbacks: `wake_channel()`/`wake_sync_channel()` + `add_job()`; drain with `try_recv()`.
-- JS pulls a stream (`for await`): `new_async_iterator()`; if fed from another thread, `cx.waker()` + `notify(|| mutate)` on every push/finish/fail/stop.
-
-Wake rule of thumb: `Wait`/`Again`/`Pending` is not a wake. `commit()`,
-wake-channel send/drop, and `ZqWaker::notify()/wake()` are wakes.
-
-### 4.7 Properties, accessors, and callbacks
-
-`#[zq_method(get)]` / `#[zq_method(set)]` make a method a property accessor, so it
-reads as a field:
-
-```rust
-#[zq_method(get, name = "rootNode")]
-fn root_node<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> { /* ... */ }
-
-#[zq_method(set, name = "pageScale")]
-fn set_page_scale<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
-    let factor = cc.arg_f64(ctx, 0)?;
-    // ... apply it ...
-    Ok(ZqValue::undefined())      // setters return undefined
-}
-```
-
-Prefer an accessor over a `getX()` method when the value is a plain attribute:
-`tree.rootNode` beats `tree.getRootNode()`.
-
-**Method name forms (`#[zq_method]` / `#[zq_static_method]`).**
-
-```rust
-#[zq_method]                                    // JS: obj.doWork()
-fn doWork<'a>(...) -> ... { /* ... */ }
-
-#[zq_method(name = "clear")]                    // JS: obj.clear()
-fn js_clear<'a>(...) -> ... { /* ... */ }
-
-#[zq_method(name = "[Symbol.asyncIterator]")]  // JS: obj[Symbol.asyncIterator]()
-fn async_iter<'a>(...) -> ... { /* ... */ }
-
-#[zq_static_method(name = "[Symbol.toStringTag]", get)] // JS: Cls[Symbol.toStringTag]
-fn to_string_tag<'a>(...) -> ... { Ok(ZqValue::new_string(ctx, "MyClass")?) }
-```
-
-For Symbol keys, `name` must be exactly `"[Symbol.<name>]"` (brackets included),
-for example `"[Symbol.iterator]"` or `"[Symbol.asyncIterator]"`. A normal string
-name remains a normal string property.
-
-**A property is one body.** Two methods that publish the same JS name are a
-compile error (`publishes the JS name 'tag' twice`), so a getter/setter pair is
-one function marked `get, set`; the setter's value arrives as `cc.arg(0)`, and an
-empty argument list means the getter ran:
-
-```rust
-#[zq_method(name = "lastSeen", get, set)]
-fn last_seen<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-    if !cc.is_empty() {                       // setter
-        let v = cc.arg(0).raw();
-        JsDatabase::with_payload_mut(cc.this(), |p| {
-            p.last_seen = Some(v);
-        })
-        .ok_or_else(|| ctx.throw_type("not a Database"))?;
-        return Ok(ZqValue::undefined());
-    }
-    let last_seen = JsDatabase::with_payload(cc.this(), |p| p.last_seen)
-        .ok_or_else(|| ctx.throw_type("not a Database"))?;
-    match last_seen { // getter
-        Some(raw) => Ok(ZqValue::from(raw)),
-        None => Ok(ZqValue::undefined()),
-    }
-}
-```
-
-Reading fields off an object JS handed you:
-
-| need                | call                                                     |
-| ------------------- | -------------------------------------------------------- |
-| a string field      | `obj.get_string_str(ctx, "k")? -> Option<String>`        |
-| a number field      | `obj.get_f64_str(ctx, "k")? -> Option<f64>`              |
-| a bool field        | `obj.get_bool_str(ctx, "k")? -> Option<bool>`            |
-| a nested object     | `obj.get_object_str(ctx, "k")? -> Option<ZqValue>`       |
-| a nested array      | `obj.get_array_str(ctx, "k")? -> Option<ZqValue>`        |
-| required string     | `obj.get_property_str(ctx, "k")?` (throws if absent)     |
-| presence            | `obj.has_property_str(ctx, "k")?`                        |
-| call a method on it | `obj.invoke_str(ctx, "method", &[a, b])?`                |
-| build an array      | `ZqValue::new_array(ctx, &[a, b])?`, or `push` in a loop |
-
-The three typed readers are not symmetric, and the difference bites:
-`get_string_str` is a **strict** read (a number in a string field is a
-`TypeError`), while `get_f64_str` and `get_bool_str` **coerce** (`"5"` -> `5.0`).
-Absent and `nullish` both give `None`.
-
-`new_function` is how you attach a native function as a value on an object you
-are building - the only way to put one there:
-
-```rust
-let f = ZqValue::new_function(ctx, js_accept::trampoline(), "accept", magic)?;
-obj.set_property_str(ctx, "accept", f)?;
-```
-
-The result is callable but carries no `prototype` object, so `x instanceof
-thatFn` throws (`operand 'prototype' property is not an object`) - expose a real
-class when JS has to test membership.
-
-#### Reaching a class prototype
+### 5.2 Prototype members and internal classes
 
 **Declare members. Installing them at runtime is the fallback, not the way to
 write it.** Work down this list and stop at the first that fits:
@@ -934,7 +800,249 @@ A class registered twice by the same extension gets **two** class ids, and
 `new_instance` resolves to the first — so a second `register_id` plus a second
 install lands on a different prototype than the first. Install once.
 
-### 4.8 Binary data
+## 6. Defining a module
+
+A module is the unit the host loads. One `#[zq_module]` function marks the entry
+point, and `exports` lists everything JS can see.
+
+### 6.1 The entry point
+
+```rust
+#[zq_module(
+    name = "myext",
+    version = "1.2.3",          // optional; defaults to CARGO_PKG_VERSION
+    exports = [add, VERSION, Handle],
+    finalize = finalize
+)]
+fn module_init(ctx: &ZqCtx) -> Result<(), ZqError> {
+    // ...
+    Ok(())
+}
+```
+
+- `name` is a label; the host decides the import specifier (chapter 14).
+- `version` is diagnostic, not a compatibility axis.
+- `exports` lists functions, classes, and values. An item not listed does not
+  exist in JS.
+- The function is always the init hook, whatever it is named.
+- `finalize = f` names a teardown hook, normally
+  `unsafe extern "C" fn(*mut ZqRuntime)`, called once per runtime.
+
+### 6.2 The init hook
+
+Whatever the module must set up before any exported function runs goes here. Two
+signature forms, both always registered:
+
+- `fn module_init()` - a registered no-op; it is still called. Use it when there
+  is nothing to set up.
+- `fn module_init(ctx: &ZqCtx) -> Result<(), ZqError>` - real init logic. Note
+  the **reference**: the generated trampoline passes `&ctx`, not a `ZqCtx`.
+
+**When it runs.** During that module's evaluation, synchronously, on the JS
+thread. By then the host has already registered every exported class (a
+`#[zq_class]` export is registered in a pre-pass, so it exists before your hook),
+and it publishes the remaining exports right after the hook returns. So the hook
+runs before any exported function can be called, and before a `#[zq_export]`
+value is built - which makes it the place to prepare what those need.
+
+**How many times.** One call per module record:
+
+| situation                                                     | calls                                                                                                                                |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| one `import`, or many imports of the same file in one runtime | **1** - the cache is keyed by the canonical `file://` URL, so relative, absolute and symlinked spellings collapse to one record      |
+| the same file imported by two runtimes in one process         | **1 per runtime** - dlopen happens once, each runtime registers the library independently                                            |
+| a host that registers the same file twice by hand             | dlopen still happens once, but a second module record appears and imports resolve to the first - which hook ran becomes host-defined |
+
+"Once" therefore means **once per runtime**, not once per process and not once
+per `import` statement.
+
+**What belongs in it.** Anything that needs this runtime, done once, before the
+first call:
+
+```rust
+#[zq_module(name = "myext", exports = [new_element], finalize = finalize)]
+fn module_init(ctx: &ZqCtx) -> Result<(), ZqError> {
+    // 1. name the async executor if you use `promise_with_future` (your runtime's spawn)
+    ctx.set_default_executor(spawn_on_my_runtime);
+
+    // 2. register internal classes, and install members whose names are data
+    let class_id = ctx.register_class(JsElement::class_def())?;
+    ctx.class_install_prototype_members(class_id, &[ZqMember::const_int("LIMIT", 7)])?;
+
+    // 3. seed per-runtime state, and remember where the library was loaded from
+    let dir = zuqe_zapi::module_path()
+        .and_then(|p| std::path::Path::new(p).parent().map(|d| d.to_path_buf()));
+    STATE.with(*ctx, |st| st.module_dir = dir); // `ZqCtx` is `Copy`
+    Ok(())
+}
+```
+
+(`STATE` is a `ZqRuntimeState` slot, chapter 3; `JsElement` an internal class,
+5.2.)
+
+Do **not** block in it: the hook sits inside module evaluation, so slow init
+delays the import. Start a thread, or install a job, and let the exported API
+report readiness.
+
+**If it returns `Err`.** The import fails, and the record is marked errored, so
+later imports in that runtime rethrow the same failure instead of retrying -
+while the classes registered in the pre-pass are already present. The host
+reports the failure its own way; anything you threw inside the hook never reaches
+JS. A hook that cannot fail needs no recovery story; one that can leaves the
+runtime in a state neither side can clean up. Prefer moving fallible work into a
+function that runs on first use.
+
+The other common items: `set_default_executor` when you use `promise_with_future` (7.4),
+an internal class you need but do not export (`ctx.register_class(...)`), and
+initial per-runtime state (chapter 3).
+
+### 6.3 The finalize hook
+
+`finalize = f` registers a hook that runs once per runtime that imported the
+module, when that runtime is torn down. The hook is normally
+`unsafe extern "C" fn(*mut ZqRuntime)` and receives the runtime's identity
+handle; the JS heap is no longer usable, so do not call any JS API.
+
+```rust
+unsafe extern "C" fn finalize(rt: *mut ZqRuntime) {
+    STATE.finalize(rt);      // drop this runtime's per-runtime state
+}
+```
+
+Drop native state here. A panic in `finalize` aborts the process, like any other
+trampoline (chapter 9).
+
+### 6.4 Module path and bundled resources
+
+`zuqe_zapi::module_path()` returns the path the host resolved for this library
+(`None` if it gave none). Its parent directory is where bundled resources live;
+resolve against it, never against the current working directory. Call it once in
+`module_init` and cache the directory in per-runtime state.
+
+## 7. Code patterns
+
+### 7.1 Returning values
+
+| JS value                | how                                                                            |
+| ----------------------- | ------------------------------------------------------------------------------ |
+| `undefined`             | `Ok(ZqValue::undefined())`                                                     |
+| `null`                  | `ZqValue::null()`                                                              |
+| `true` / `false`        | `ZqValue::bool(b)`                                                             |
+| number                  | `ZqValue::number(1.5)` or `ZqValue::int32(1)`                                  |
+| string                  | `ZqValue::new_string(ctx, "hi")?`                                              |
+| object                  | `ZqValue::new_object(ctx)?`                                                    |
+| object with a prototype | `ZqValue::new_object_with_proto(ctx, proto)?`                                  |
+| array                   | `ZqValue::new_array(ctx, &[a, b])?`                                            |
+| bytes                   | `ZqValue::typed_array(ctx, &data)?` (chapter 7.3)                              |
+| `Error`                 | `ZqValue::new_error(ctx, ZqErrorType::Type, "msg")?` then `ctx.throw_value(e)` |
+| a native function       | `ZqValue::new_function(ctx, item::trampoline(), "name", magic)?`               |
+
+Filling an object:
+
+```rust
+let obj = ZqValue::new_object(ctx)?;
+obj.set_property_str(ctx, "size", ZqValue::number(meta.len() as f64))?;
+obj.set_property_str(ctx, "name", ZqValue::new_string(ctx, &p.path)?)?;
+Ok(obj)
+```
+
+### 7.2 Properties, accessors, and callbacks
+
+`#[zq_method(get)]` / `#[zq_method(set)]` make a method a property accessor, so it
+reads as a field:
+
+```rust
+#[zq_method(get, name = "rootNode")]
+fn root_node<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> { /* ... */ }
+
+#[zq_method(set, name = "pageScale")]
+fn set_page_scale<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
+    let factor = cc.arg_f64(ctx, 0)?;
+    // ... apply it ...
+    Ok(ZqValue::undefined())      // setters return undefined
+}
+```
+
+Prefer an accessor over a `getX()` method when the value is a plain attribute:
+`tree.rootNode` beats `tree.getRootNode()`.
+
+**Method name forms (`#[zq_method]` / `#[zq_static_method]`).**
+
+```rust
+#[zq_method]                                    // JS: obj.doWork()
+fn doWork<'a>(...) -> ... { /* ... */ }
+
+#[zq_method(name = "clear")]                    // JS: obj.clear()
+fn js_clear<'a>(...) -> ... { /* ... */ }
+
+#[zq_method(name = "[Symbol.asyncIterator]")]  // JS: obj[Symbol.asyncIterator]()
+fn async_iter<'a>(...) -> ... { /* ... */ }
+
+#[zq_static_method(name = "[Symbol.toStringTag]", get)] // JS: Cls[Symbol.toStringTag]
+fn to_string_tag<'a>(...) -> ... { Ok(ZqValue::new_string(ctx, "MyClass")?) }
+```
+
+For Symbol keys, `name` must be exactly `"[Symbol.<name>]"` (brackets included),
+for example `"[Symbol.iterator]"` or `"[Symbol.asyncIterator]"`. A normal string
+name remains a normal string property.
+
+**A property is one body.** Two methods that publish the same JS name are a
+compile error (`publishes the JS name 'tag' twice`), so a getter/setter pair is
+one function marked `get, set`; the setter's value arrives as `cc.arg(0)`, and an
+empty argument list means the getter ran:
+
+```rust
+#[zq_method(name = "lastSeen", get, set)]
+fn last_seen<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+    if !cc.is_empty() {                       // setter
+        let v = cc.arg(0).raw();
+        JsDatabase::with_payload_mut(cc.this(), |p| {
+            p.last_seen = Some(v);
+        })
+        .ok_or_else(|| ctx.throw_type("not a Database"))?;
+        return Ok(ZqValue::undefined());
+    }
+    let last_seen = JsDatabase::with_payload(cc.this(), |p| p.last_seen)
+        .ok_or_else(|| ctx.throw_type("not a Database"))?;
+    match last_seen { // getter
+        Some(raw) => Ok(ZqValue::from(raw)),
+        None => Ok(ZqValue::undefined()),
+    }
+}
+```
+
+Reading fields off an object JS handed you:
+
+| need                | call                                                     |
+| ------------------- | -------------------------------------------------------- |
+| a string field      | `obj.get_string_str(ctx, "k")? -> Option<String>`        |
+| a number field      | `obj.get_f64_str(ctx, "k")? -> Option<f64>`              |
+| a bool field        | `obj.get_bool_str(ctx, "k")? -> Option<bool>`            |
+| a nested object     | `obj.get_object_str(ctx, "k")? -> Option<ZqValue>`       |
+| a nested array      | `obj.get_array_str(ctx, "k")? -> Option<ZqValue>`        |
+| required string     | `obj.get_property_str(ctx, "k")?` (throws if absent)     |
+| presence            | `obj.has_property_str(ctx, "k")?`                        |
+| call a method on it | `obj.invoke_str(ctx, "method", &[a, b])?`                |
+| build an array      | `ZqValue::new_array(ctx, &[a, b])?`, or `push` in a loop |
+
+The three typed readers are not symmetric, and the difference bites:
+`get_string_str` is a **strict** read (a number in a string field is a
+`TypeError`), while `get_f64_str` and `get_bool_str` **coerce** (`"5"` -> `5.0`).
+Absent and `nullish` both give `None`.
+
+`new_function` is how you attach a native function as a value on an object you
+are building - the only way to put one there:
+
+```rust
+let f = ZqValue::new_function(ctx, js_accept::trampoline(), "accept", magic)?;
+obj.set_property_str(ctx, "accept", f)?;
+```
+
+The result is callable but carries no `prototype` object, so `x instanceof
+thatFn` throws (`operand 'prototype' property is not an object`) - expose a real
+class when JS has to test membership.
+
+### 7.3 Binary data
 
 For anything crossing as raw bytes - audio, images, blobs, wire protocols. JS
 represents these as ArrayBuffer and the typed arrays.
@@ -997,7 +1105,118 @@ fn make_f32<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqErr
 - Bytes are host-native endianness (little-endian on every mainstream target). A
   wire format with a fixed byte order needs its own conversion, not a cast.
 
-## 5. Arguments
+### 7.4 Async code (Promises, jobs, streams)
+
+Async work has two shapes:
+
+- **one-shot**: one value, one error, or one completion signal -> a Promise;
+- **continuous**: many values over time -> a callback stream or an async iterator,
+  never a Promise.
+
+Pick the primitive by where the result comes from:
+
+| situation                                             | call                                                                                     |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| one value / error / completion signal, produced later | `promise_with_result_slot(keep_alive, roots, convert)` -> `(promise, slot)`; commit once |
+| the value is already known                            | same, commit before returning                                                             |
+| the work is already a Rust `Future`                   | `promise_with_future(keep_alive, fut, spawn, roots, convert)`                                     |
+| completion is a polled condition, not a value         | `promise_with_job(keep_alive, roots, poll)` -> `ZqJobStep`                                |
+| many values over time                                 | wake channel + `add_job`, or `ZqWaker` + `new_async_iterator`                             |
+
+Rules:
+
+- **For a single signal or value, use the result slot.** Do not use a channel or
+  waker to deliver one value.
+- **Channel/waker are for continuous data**, or to wake a polled condition where
+  no data travels.
+- `commit()` wakes the parked loop. Dropping the last uncommitted slot is a
+  contract violation, not undefined behavior: debug builds assert, release builds
+  reject the Promise. For deliberate cancellation, commit a cancellation value
+  and handle it in `convert` instead of relying on drop.
+- Need several producers? `slot.clone()` shares the slot; the first commit wins.
+- `Pending`, `Wait` and `Again` do not wake the loop; a producer must wake it.
+- `convert` runs on the JS thread; pass every JS value it touches in `roots`
+  (the `roots` argument is the explicit mark list for deferred work). A missing
+  root can be a use-after-free, not a JS exception; root before the first GC
+  safepoint.
+- Never block the JS thread.
+
+One-shot result:
+
+```rust
+let (promise, slot) = ctx.promise_with_result_slot::<Vec<u8>, _>(
+    ZqPromiseKeepAlive::Always,
+    &[],
+    |cx, bytes| ZqValue::typed_array(cx, &bytes),
+)?;
+std::thread::spawn(move || {
+    let _ = slot.commit(read_bytes());
+});
+Ok(promise)
+```
+
+Rust `Future` (name the executor once per runtime):
+
+```rust
+ctx.set_default_executor(|fut| { tokio::spawn(fut); }); // in module init
+ctx.promise_with_future(
+    ZqPromiseKeepAlive::Always,
+    async move { fetch(url).await.map_err(|e| e.to_string()) },
+    None, // Some(spawn) overrides the default for this call
+    &[],
+    |cx, body: String| ZqValue::new_string(cx, &body),
+)
+```
+
+Polled condition (`Pending` does not wake; the waker only wakes, it carries no
+data):
+
+```rust
+let ready = Arc::new(AtomicBool::new(false));
+let waker = cx.waker();
+let flag = Arc::clone(&ready);
+std::thread::spawn(move || {
+    do_work();
+    waker.notify(|| flag.store(true, Ordering::Release));
+});
+ctx.promise_with_job(ZqPromiseKeepAlive::Always, &[], move |_| {
+    if ready.load(Ordering::Acquire) {
+        ZqJobStep::resolve(ZqValue::undefined())
+    } else {
+        ZqJobStep::Pending
+    }
+})
+```
+
+Continuous streams never use a Promise — they use a wake channel + `add_job`
+for push, or `ZqWaker` + `new_async_iterator` for pull:
+
+```rust
+// push to JS callbacks: wake on send/drop, drain try_recv in the job
+let (tx, rx) = cx.wake_channel::<Msg>();
+cx.add_job(Pump { rx }, &[cb.raw()]);
+
+// pull by JS: wake on every push and terminal transition
+let waker = cx.waker();
+std::thread::spawn(move || {
+    while let Some(item) = produce() {
+        waker.notify(|| queue.lock().unwrap().push(item));
+    }
+    waker.notify(|| *done.lock().unwrap() = true);
+});
+cx.new_async_iterator(FeedIter { queue })
+```
+
+(`read_bytes`, `fetch`, `do_work`, `produce`, `Pump`, `FeedIter` and the queue
+stand for your own code; every zapi call shown is real.)
+
+Keep-alive: `ZqPromiseKeepAlive::Always` / `WhileObserved` for Promises;
+`ZqPoll::Again` / `AgainNoHold` for jobs. Use `cx.set_poll_hint(ms)` for timed
+waits, and re-check the deadline on every poll.
+
+Long-form patterns for these cases are in [async.md](./async.md).
+
+## 8. Arguments
 
 Every parameter needs an explicit, strict check.
 
@@ -1035,7 +1254,7 @@ Readers: `cc.arg(n)`, `arg_f64`, `arg_i32`, `arg_bool`, `arg_string`,
 `cc.args()`. A missing argument is `undefined` and therefore not a member of
 `allowed`: an optional enum parameter needs `"undefined"` in its list. Note what they really are: `arg_f64`/`arg_i32`/`arg_bool` are
 coercions (`ToNumber` / `ToInt32` / `ToBoolean`), not type checks; `arg_string`
-is a strict read (a non-string leaves a pending `TypeError`, chapter 5's trap
+is a strict read (a non-string leaves a pending `TypeError`, chapter 8's trap
 below); `arg_enum` is strict and produces a `RangeError`.
 
 Options objects: reject a non-object with a `TypeError`, then read each key and
@@ -1053,7 +1272,7 @@ pending on the context. Swallow that `Err` and the next native call that returns
 | coerce, like `String(x)`          | `coerce_string`                                      |
 | tolerate a non-string             | `try_string_read_utf8` (clears it, returns `Option`) |
 
-## 6. Errors
+## 9. Errors
 
 `ctx.throw_*` raises a typed JS error and returns a marker, so it composes with
 `?`:
@@ -1094,7 +1313,7 @@ let n = value.ok_or_else(|| ctx.throw_range("out of range"))?;
 - `throw_*` takes `&str`: build a message with `&e.to_string()` rather than
   passing the error itself.
 
-## 7. Threading
+## 10. Threading
 
 1. **JS values never cross a thread boundary.** Workers move Rust data only;
    convert on the JS thread.
@@ -1102,12 +1321,13 @@ let n = value.ok_or_else(|| ctx.throw_range("out of range"))?;
    parameter each time.
 3. **Everything JS-facing runs on the JS thread**: building values, property
    access, calling functions. A `convert` closure is the designated place.
-4. **Always route results back through a wake channel.** A worker that computes
-   and then stays silent parks the loop forever.
+4. **Wake the loop when a parked consumer has work.** One-shot results wake via
+   `commit`; a polling job needs a wake source (`ZqWaker` or a channel send/drop)
+   or `set_poll_hint`; `Pending` / `Wait` / `Again` alone never wake.
 5. **Keep per-runtime data per-runtime** - use `ZqRuntimeState` (chapter 3), not
    a bare `static` or `thread_local!`.
 
-## 8. GC tracing
+## 11. GC tracing
 
 The collector sees only the JS heap. A `ZqRawValue` (an integer handle) stored
 in your Rust struct is invisible to it, so an unmarked one is unreachable as far
@@ -1116,11 +1336,11 @@ as the collector is concerned and gets freed while you still hold it.
 Native code can hold a JS value in three places, and each needs its own answer to
 "who marks it?":
 
-| holds JS values in          | marked by                                                   |
-| --------------------------- | ----------------------------------------------------------- |
+| holds JS values in          | marked by                                                |
+| --------------------------- | -------------------------------------------------------- |
 | a class payload             | the class, automatically - unless you write `payload_no_gc` |
-| a `ZqJob` payload           | `add_job`, automatically and unavoidably                    |
-| a `static` / `thread_local` | you, via `ZqRuntimeState` (chapter 3)                       |
+| a pending Promise or job    | you, by listing every handle in the `roots` argument     |
+| a `static` / `thread_local` | you, via `ZqRuntimeState` (chapter 3)                    |
 
 ### Does this field need a mark?
 
@@ -1156,7 +1376,7 @@ newtype payload needs a hand-written `impl ZqGcTrace for ...`.
 
 The trace runs at GC safepoints, through a shared reference to the payload. Keep
 `with_payload*` closures free of JS/engine calls so a trace can never observe a
-live borrow (§4.1).
+live borrow (§5.1).
 
 **`payload_no_gc` is an optimization, not a default.** A traced payload is always
 correct; an untraced one is an assertion you are making. Omitting it costs a
@@ -1175,21 +1395,24 @@ So the attribute is a reviewable claim ("nothing here is a JS value"). Adding a
 `ZqRawValue` later without removing it turns the claim into a lie that nothing
 will tell you about.
 
-### Marking a job payload
+### Passing roots to a promise or job
 
-```rust
-impl ZqGcTrace for StreamJob {
-    fn trace(&self, gcx: &mut ZqGcTraceCtx) {
-        if let Some(raw) = self.on_partial { let _ = gcx.mark(raw); }
-        if let Some(raw) = self.on_final   { let _ = gcx.mark(raw); }
-        if let Some(raw) = self.on_error   { let _ = gcx.mark(raw); }
-    }
-}
-```
+A closure, a future or a `ZqJob` payload is opaque to the collector. Every JS
+handle the deferred code touches must be listed in `roots`:
 
-Three callbacks means three marks; the one you skip is the one that crashes. The
-job holds JS handles, so declare them as `roots` when you queue it (the engine
-marks roots for the job's lifetime):
+- `promise_with_result_slot`, `promise_with_future`, `promise_with_job`:
+  `roots: &[ZqValue<'cx>]`;
+- `add_job`: `roots: &[ZqRawValue]`.
+
+The engine copies the handles and marks them until the job ends (the Promise
+settles or is rejected; the job returns `Done` or is dropped). Passing `&[]` is
+correct only when the deferred code uses the Rust payload alone and creates every
+JS value it needs from scratch.
+
+A missing root can be a use-after-free: once nothing else keeps the value alive,
+the collector frees it, and the next call through its handle reads freed memory.
+Debug builds assert in the GC; release builds crash or corrupt memory silently.
+It is never a JS exception you can catch.
 
 ```rust
 impl ZqJob for StreamJob {
@@ -1201,7 +1424,10 @@ let roots = [cb]; // every ZqRawValue the job may touch
 ctx.add_job(job, &roots);
 ```
 
-Pass `&[]` only when the job holds no JS values.
+Three callbacks means three roots; the one you skip is the one that crashes.
+The same rule applies to a `convert` closure: put every JS value it will call or
+read in the `roots` argument of the `promise_*` call, and build that list before
+the first GC safepoint.
 
 **A `trace` body only marks.** It runs during collection, with the heap in an
 unknown state: do not allocate a JS value, call JS, lock anything, or panic -
@@ -1237,17 +1463,21 @@ confirm it does something:
 - Then remove the mark, rebuild, and confirm the callback stops arriving. A check
   that passes both with and without the mark is not checking anything.
 
-## 9. Pitfalls
+## 12. Pitfalls
 
 | pitfall                                                                                                       | consequence                                                                                                                                  | rule                                                                                               |
 | ------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `payload_no_gc` on a payload holding a JS value                                                               | process dies                                                                                                                                 | unsure? leave it off - chapter 8                                                                   |
+| `payload_no_gc` on a payload holding a JS value                                                               | process dies                                                                                                                                 | unsure? leave it off - chapter 11                                                                  |
 | forgetting one `mark` among several                                                                           | crash on that callback only                                                                                                                  | mark every handle                                                                                  |
 | `string_read_utf8` error swallowed                                                                            | pending exception trips a later assert                                                                                                       | propagate, or use `coerce_string` / `try_string_read_utf8`                                         |
 | `let _ =` on a fallible call                                                                                  | error silently lost                                                                                                                          | propagate with `?`; only `mark` in `trace`                                                         |
 | storing a `ZqCtx`                                                                                             | dangling context                                                                                                                             | take it per tick                                                                                   |
 | sending a JS value to a worker thread                                                                         | engine data race                                                                                                                             | convert on the JS thread                                                                           |
-| `AsyncIterResult::Wait` / `ZqPoll::Again` but producer never wakes                                            | iterator/job hangs forever (engine parked)                                                                                                   | wake on every state change: `ZqWaker::notify` / wake channel send+drop; see [async.md](./async.md) |
+| a JS value used by `convert` / a poll / a job missing from `roots`                                            | can be a use-after-free: debug GC assert, release crash or corruption; never a JS exception                                                  | list it in `roots` at the call, before the first GC safepoint                                     |
+| rooting a handle only after a GC safepoint                                                                    | the value may already be freed; the root is too late                                                                                         | snapshot and root it at the `promise_*`/`add_job` call                                            |
+| `AsyncIterResult::Wait` / `ZqPoll::Again` but producer never wakes                                            | iterator/job hangs forever (engine parked)                                                                                                   | wake on every state change: `ZqWaker::notify` / wake channel send+drop                            |
+| wake channel used to deliver a single value                                                                   | needless queue and polling code                                                                                                              | use `promise_with_result_slot` and `commit` once                                                   |
+| a Promise created per stream item                                                                             | leak, ordering problems, no backpressure                                                                                                     | one callback job or one async iterator for the stream                                              |
 | bare `mpsc::Sender` / custom queue without waker                                                              | lost wakeup, loop parks forever                                                                                                              | use `wake_channel`/`wake_sync_channel`, or `cx.waker()` + `notify()`                               |
 | finish/fail/stop mutates queue but does not wake                                                              | consumer stuck on last `Wait`/`Again`                                                                                                        | wake on terminal transitions too; `ZqWaker`/wake sender Drop wakes                                 |
 | unbounded queue, no backpressure                                                                              | silent memory growth                                                                                                                         | bound it (`wake_sync_channel` / bounded queue) and count drops                                     |
@@ -1261,7 +1491,7 @@ confirm it does something:
 | finalize hook calling a JS API                                                                                | crash at teardown                                                                                                                            | drop state, do not trace it                                                                        |
 | resolving a bundled resource against the cwd                                                                  | works in dev, missing in the install                                                                                                         | resolve against `module_path()`'s directory                                                        |
 | stale build after a scripted edit                                                                             | you test the wrong binary                                                                                                                    | rebuild, restart the host process                                                                  |
-| `arg_f64` treated as a type check                                                                             | `"5"` silently becomes `5`                                                                                                                   | coercions are not checks - test `kind()` first (chapter 5)                                         |
+| `arg_f64` treated as a type check                                                                             | `"5"` silently becomes `5`                                                                                                                   | coercions are not checks - test `kind()` first (chapter 8)                                         |
 | release build                                                                                                 | memory bugs become silent corruption                                                                                                         | debug everywhere                                                                                   |
 | `panic!` / `unwrap()` / an index in a body, `finalize`, or `trace`                                            | process aborts (`panic in a function that cannot unwind`)                                                                                    | return `Err(ctx.throw_*)`; never unwrap script-controlled data                                     |
 | crossing a GC safepoint (any JS/engine call, `ctx.throw_*` included) or `take_payload` inside `with_payload*` | a live borrow is traced (aliasing UB), a moved-out handle goes untraced and can be collected, re-entry can double-borrow or free the payload | snapshot pure Rust data inside the closure; do every JS-facing call outside                        |
@@ -1274,12 +1504,12 @@ confirm it does something:
 | accepting any buffer in `buf_bytes`                                                                           | a wrong view is reinterpreted silently                                                                                                       | pin the `ZqBufKind` from `get_buf_type`                                                            |
 | `i64` / `f16` / a struct in `typed_array`                                                                     | does not compile (`ZqTypedArrayElem` is sealed)                                                                                              | `new_buf` with raw bytes and a `ZqBufKind`                                                         |
 
-## 10. API map
+## 13. API map
 
 Grouped by the type that owns the method. Every name below is exact - if it is not
 in this table, it is not a `pub` method of `zuqe_zapi`.
 
-### 10.1 `ZqCtx` - the context handle
+### 13.1 `ZqCtx` - the context handle
 
 | need                                         | call                                                                     |
 | -------------------------------------------- | ------------------------------------------------------------------------ |
@@ -1287,12 +1517,13 @@ in this table, it is not a `pub` method of `zuqe_zapi`.
 | call a function / a constructor              | `call_function`, `call_constructor`                                      |
 | call a callback whose throw cannot propagate | `call_event_handler` - returns whether it threw and clears the exception |
 | JSON                                         | `json_parse`, `json_stringify`                                           |
-| class registration                           | `register_class`, `new_instance`                                         |
+| class registration                           | `register_class`, `class_prototype`, `class_install_prototype_members`, `new_instance` |
 | a wake handle for another thread             | `wake_handle` -> `ZqWakeHandle`                                          |
+| ask the loop to run again after a delay      | `set_poll_hint(ms)`                                                      |
 | this runtime's identity                      | `runtime` -> `ZqRuntime::id`                                             |
 | trace values held outside the JS heap        | `gc_set_trace_func`                                                      |
 
-### 10.2 `ZqCallInfo` - arguments
+### 13.2 `ZqCallInfo` - arguments
 
 | need                                                     | call                                    |
 | -------------------------------------------------------- | --------------------------------------- |
@@ -1305,7 +1536,7 @@ in this table, it is not a `pub` method of `zuqe_zapi`.
 | which stacked JS name was called                         | `magic`                                 |
 | was this a `new` call (class constructor path)           | `flags`, `is_constructor`               |
 
-### 10.3 `ZqValue` - inspect and convert
+### 13.3 `ZqValue` - inspect and convert
 
 | need                                        | call                                                                                                                      |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
@@ -1316,7 +1547,7 @@ in this table, it is not a `pub` method of `zuqe_zapi`.
 | shape checks, no `?`                        | `as_object`, `as_array`, `as_function`                                                                                    |
 | array length / append                       | `length`, `push`                                                                                                          |
 
-### 10.4 `ZqValue` - build
+### 13.4 `ZqValue` - build
 
 | need                          | call                                                                          |
 | ----------------------------- | ----------------------------------------------------------------------------- |
@@ -1329,7 +1560,7 @@ in this table, it is not a `pub` method of `zuqe_zapi`.
 | read bytes back / what is it  | `buf_bytes`, `get_buf_type`                                                   |
 | JSON (`serde_json_support`)   | `from_json(cx, &v)`, `to_json(cx) -> Option`                                  |
 
-### 10.5 `ZqValue` - strings
+### 13.5 `ZqValue` - strings
 
 | need                                                              | call                   |
 | ----------------------------------------------------------------- | ---------------------- |
@@ -1338,7 +1569,7 @@ in this table, it is not a `pub` method of `zuqe_zapi`.
 | `String(x)` semantics                                             | `coerce_string`        |
 | a symbol's description                                            | `symbol_description`   |
 
-### 10.6 `ZqValue` - properties
+### 13.6 `ZqValue` - properties
 
 Each access has two forms: a key that is already a `ZqValue`, and a `_str` form
 taking a UTF-8 `&str` (no intermediate JS string).
@@ -1357,16 +1588,17 @@ taking a UTF-8 `&str` (no intermediate JS string).
 | read as an enum (-> `RangeError`)    | -                                                                                                                              | `get_enum`                                      |
 | integer index                        | `get_index`, `set_index`                                                                                                       | -                                               |
 | set and chain                        | `with`                                                                                                                         | -                                               |
-| own-property introspection           | `own_property_descriptor`, `own_property_descriptor_str`, `own_property_names(ctx, include_symbols)` -> `ZqPropertyDescriptor` |                                                 |
+| own descriptor                       | `own_property_descriptor`, `own_property_descriptor_str` -> `Option<ZqPropertyDescriptor>` | -                                               |
+| own names / entries                  | `own_property_names(ctx, include_symbols: bool)` -> `ZqValue` (Array); `own_property_entries(ctx)` -> `Vec<(String, ZqValue)>` | - |
 
-### 10.7 Calling out of a value
+### 13.7 Calling out of a value
 
 | need                                | call                       |
 | ----------------------------------- | -------------------------- |
 | `obj.method(...)` with `this = obj` | `invoke`, `invoke_str`     |
 | `fn(...)` / `new Cls(...)`          | `call`, `call_constructor` |
 
-### 10.8 Errors
+### 13.8 Errors
 
 | need                               | call                                                                                                                               |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
@@ -1375,27 +1607,43 @@ taking a UTF-8 `&str` (no intermediate JS string).
 | raise a value you built            | `ctx.throw_value(val)`                                                                                                             |
 | read / clear the pending exception | `ctx.exception`, `ctx.take_exception`                                                                                              |
 
-### 10.9 Async and the event loop
+### 13.9 Async and the event loop
+
+One-shot work becomes a Promise; continuous data becomes a channel-fed job or an
+async iterator. For a single value, prefer `promise_with_result_slot`; do not use
+a channel or waker to deliver one value.
 
 | need                                  | call                                                                                                                                        |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --- | -------------------------------------------------------------------- |
-| one result from a worker thread       | `promise_with_result_slot(keep_alive, roots, convert)` -> `(promise, slot)`; worker `slot.commit(v)` (see 4.3/4.4)                           |
-| one result from a Rust `Future`       | `promise_fut(keep_alive, fut, spawn: Option<ZqExecutor>, roots, convert)`; `spawn=None` uses default executor                               |
-| name the executor once (per runtime)  | `set_default_executor(\|fut\| { runtime.spawn(fut); })` (`ZqExecutor = fn(Pin<Box<dyn Future<Output=()> + Send>>)`); first call wins        |
-| poll/settle a Promise manually        | `promise_with_job(keep_alive, roots, poll)` where `poll: FnMut(ZqCtx) -> ZqJobStep`; `ZqJobStep::{Pending, resolve(v), reject(v)}`          |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| one value / error / completion signal | `promise_with_result_slot(keep_alive, roots, convert)` -> `(promise, slot)`; `slot.commit(v)` once, from any thread                         |
+| one value from a Rust `Future`        | `promise_with_future(keep_alive, fut, spawn: Option<ZqExecutor>, roots, convert)`; `spawn=None` uses the default executor                           |
+| one polled condition                  | `promise_with_job(keep_alive, roots, poll)` where `poll: FnMut(ZqCtx) -> ZqJobStep`; `ZqJobStep::{Pending, resolve(v), reject(v)}`          |
+| name the executor once (per runtime)  | `set_default_executor(\|fut\| { tokio::spawn(fut); })` (`ZqExecutor = fn(Pin<Box<dyn Future<Output=()> + Send>>)`); a non-capturing closure or a fn item; first call wins |
+| a timed wait / deadline               | `cx.set_poll_hint(ms)` on each poll of a `promise_with_job`, and re-check the deadline                                                      |
 | a persistent polling job              | `add_job(job, roots: &[ZqRawValue])` (`ZqJob::run -> ZqPoll::{Done, Again, AgainNoHold}`); `Again` keeps loop alive, `AgainNoHold` does not |
-| wake-aware mpsc channel               | `wake_channel::<T>() -> (ZqWakeSender<T>, Receiver<T>)` (unbounded) / `wake_sync_channel::<T>(bound)` (bounded, backpressure)               |
-| wake without a message / custom queue | `waker() -> ZqWaker` (`notify(                                                                                                              |     | mutate)`, `wake()`); or `wake_handle().share() -> Arc<ZqWakeHandle>` |
-| a pull-based stream                   | `new_async_iterator(iter)` (`ZqAsyncIterable::{next, on_return}`) -> `AsyncIterResult::{Value, Done, Wait}`                                 |
+| continuous push to JS callbacks       | `wake_channel::<T>() -> (ZqWakeSender<T>, Receiver<T>)` (unbounded) / `wake_sync_channel::<T>(bound)` (bounded, backpressure); drain `try_recv` in an `add_job` job |
+| continuous pull by JS                 | `waker() -> ZqWaker` (`notify(\|\| mutate)`, `wake()`) + `new_async_iterator(iter)` (`ZqAsyncIterable::{next, on_return}` -> `AsyncIterResult::{Value, Done, Wait}`) |
 
 Key semantics:
 
-- `ZqResultSlot::commit` wakes the parked loop; dropping the last uncommitted slot also wakes so the engine can observe abandonment.
-- `ZqWakeSender/ZqWakeSyncSender` wake on successful send and on Drop. `ZqWaker::notify` ties mutation+wake together.
-- `AsyncIterResult::Wait` and `ZqPoll::Again/AgainNoHold` do **not** wake by themselves; a producer must wake after making progress. See [async.md](./async.md).
-- JS values used later must be rooted: pass as `roots` to `promise_*`/`add_job`, or keep in GC-traced state/payload.
+- A result slot commits once; `commit` wakes the loop. Need several producers?
+  `slot.clone()` shares the slot; the first commit wins. Dropping the last handle
+  without a commit is a contract violation, not undefined behavior: debug builds
+  assert, release builds reject the Promise. For deliberate cancellation, commit
+  a cancellation value and handle it in `convert`.
+- `promise_with_job`'s `Pending`, `AsyncIterResult::Wait` and `ZqPoll::Again` do
+  not wake; wake on every state change (`ZqWaker::notify`, wake-channel send/drop,
+  or `set_poll_hint`).
+- `ZqWakeSender` / `ZqWakeSyncSender` wake on successful send and on Drop.
+- **Roots are the mark list for deferred work.** Pass every JS value the
+  `convert` closure, a poll or a job touches as `roots` to `promise_*` /
+  `add_job`, before the first GC safepoint, or keep it in GC-traced state/payload.
+  A missing root can be a use-after-free, not a JS exception.
+- Never block the JS thread in a body, a poll or `next`.
 
-### 10.10 Keeping JS values alive
+Full selection guidance and demos: [async.md](./async.md).
+
+### 13.10 Keeping JS values alive
 
 | need                           | call                                              |
 | ------------------------------ | ------------------------------------------------- |
@@ -1405,7 +1653,7 @@ Key semantics:
 | one `S` per runtime            | `ZqRuntimeState::{new, with, finalize, is_empty}` |
 | handle types                   | `ZqRawValue`, `ZqRuntime`                         |
 
-### 10.11 The declared surface
+### 13.11 The declared surface
 
 | need                                                                                                                                                                                                                                       | call                                                                                                                                               |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1417,7 +1665,7 @@ Key semantics:
 | a class value back as a handle                                                                                                                                                                                                             | `Class::from_def` (unsafe)                                                                                                                         |
 | the loaded dylib's resolved path (not the name JS imported it by), `None` if the host gave none. Its parent is where to resolve bundled resources. Call once in `module_init` and cache it; copy resources beside the dylib in production. | `module_path`                                                                                                                                      |
 
-## 11. Host contract (outside this crate)
+## 14. Host contract (outside this crate)
 
 Recorded so an author knows what _not_ to design around, and so nobody mistakes
 engine behaviour for an ABI promise. None of it is specified by `zuqe_zapi`.
@@ -1437,17 +1685,14 @@ engine behaviour for an ABI promise. None of it is specified by `zuqe_zapi`.
 - **Version window.** `ZQ_ABI_VERSION` / `ZQ_API_VERSION` describe what a build
   _is_; the host decides how far back it accepts.
 - **Init failure.** If the init hook returns `Err`, the host reports it its own
-  way (the zuqe engine: `InternalError: zapi module init failed`).
+  way.
 
-One host-provided helper is worth knowing because its accessor is in this crate:
-`zuqe_zapi::module_path()` returns the path the host resolved for your library
-(`None` if it gave none). Resolve bundled resources against its parent directory,
-never against the current working directory, and read it once in the init hook.
+One host-provided helper is worth knowing: `module_path()` (6.4).
 
-## 12. Starter template
+## 15. Starter template
 
 A crate that already satisfies every rule in this guide: compile it, run the
-script below, then rename and extend. It deliberately leaves out `promise_fut`,
+script below, then rename and extend. It deliberately leaves out `promise_with_future`,
 async iterators and the event-stream helpers - each has a chapter above.
 
 ```text
@@ -1487,7 +1732,7 @@ zuqe_zapi = "0.6.0"
 //!     slot — never in a bare `static` / `thread_local!`;
 //!   * every body returns `Err(ctx.throw_*)` instead of panicking;
 //!   * slow work leaves the JS thread (result slot + worker thread here;
-//!     `promise_fut` for an async runtime, `wake_channel`+`add_job` for a stream);
+//!     `promise_with_future` for an async runtime, `wake_channel`+`add_job` for a stream);
 //!   * `finalize` only drops native state — it never calls a JS API.
 
 use zuqe_zapi::macros::{
@@ -1671,8 +1916,8 @@ fn module_init(ctx: &ZqCtx) -> Result<(), ZqError> {
     // Runs once per runtime, at module evaluation, before the first exported
     // call. Everything that needs this runtime belongs here, not in a `static`.
     //
-    // If you use `promise_fut`, name the executor here once:
-    //     ctx.set_default_executor(|fut| tokio::spawn(fut));
+    // If you use `promise_with_future`, name the executor here once:
+    //     ctx.set_default_executor(|fut| { tokio::spawn(fut); });
 
     // Resolve bundled resources against the library's own directory, never the
     // current working directory.

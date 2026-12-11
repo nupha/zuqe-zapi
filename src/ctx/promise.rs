@@ -80,13 +80,11 @@ impl<'cx> ZqCtx<'cx> {
                 )
             })
     }
-}
 
-impl<'cx> ZqCtx<'cx> {
     /// Runs `fut` on `spawn` (or the registered executor) and resolves with
     /// `convert(output)` on the JS thread; `Err` rejects, and `roots` stay
     /// marked until the job ends.
-    pub fn promise_fut<T, E, F, C>(
+    pub fn promise_with_future<T, E, F, C>(
         &self,
         keep_alive: ZqPromiseKeepAlive,
         fut: F,
