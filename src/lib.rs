@@ -28,7 +28,7 @@ pub use {
     class::Class,
     ctx::{
         ZqCtx, ZqExecutor, ZqJob, ZqJobStep, ZqPoll, ZqPromiseKeepAlive, ZqResultSlot,
-        ZqRuntimeState, ZqSlotTake, ZqWakeHandle,
+        ZqRuntimeState, ZqWakeHandle,
     },
     error::{ZqError, ZqErrorType},
     ffi::{ZqApi, ZqFieldDef, ZqRawCtx, ZqRawValue, ZqRuntime},

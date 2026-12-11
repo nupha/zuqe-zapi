@@ -51,7 +51,7 @@ First decide the data shape:
 | ---------------------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
 | One-shot result/signal -> one Promise                | `promise_with_result_slot` + producer `commit`                     | `commit()` wakes; engine settles Promise; last-handle drop without commit wakes and abandons        | one blocking computation, one I/O result, one completion signal |
 | One-shot Rust `Future` -> one Promise                | `promise_fut(keep_alive, fut, spawn, roots, convert)`              | executor runs future; result is delivered through slot/wake path; `convert` on JS thread            | one async runtime / network call                                |
-| One-shot Promise driven by polling/state machine     | `promise_with_job(keep_alive, roots, poll)`                        | engine polls `ZqJobStep`; producer must wake when committing observed slot/state                    | "wait until ready/closed"                                       |
+| One-shot Promise driven by polling/state machine     | `promise_with_job(keep_alive, roots, poll)`                        | engine polls `ZqJobStep`; producer must wake when the observed state changes                    | "wait until ready/closed"                                       |
 | Continuous/multiple messages -> JS callbacks         | `wake_channel`/`wake_sync_channel` + `add_job`                     | sender wakes on `send()` and `Drop`; job drains with `try_recv()` and returns `Again`/`AgainNoHold` | device/audio/event callback pump                                |
 | Continuous/multiple values -> JS pulls (`for await`) | `waker()` + `ZqWaker::notify` + `new_async_iterator`               | `notify()` mutates+wakes; iterator returns `Wait` when empty and is polled after wake               | file/stream feed, pull-based async iterator/generator consumer  |
 | Custom queue but need raw handle control             | `wake_handle().share()` (`Arc<ZqWakeHandle>`)                      | call `wake()` after mutation; you own queue discipline                                              | specialized multi-producer queue                                |
@@ -124,9 +124,9 @@ Notes:
 - If the last slot handle is dropped without commit, the engine observes
   abandonment (no silent hang). Do not leak producers.
 - `convert` runs on the JS thread. `Err` rejects the Promise.
-- `promise_with_result_slot` replaces the deprecated `new_result_slot` +
-  `promise_from_result_slot` pair. `new_result_slot` remains only for slots a
-  `promise_with_job` poll or an async iterator drives itself.
+- `promise_with_result_slot` creates the slot and the Promise together; the
+  slot has no standalone constructor. A job that needs to poll state uses
+  `promise_with_job` + `wake_channel`/`ZqWaker` instead of a slot.
 
 ### 1.2: one-shot Rust `Future` (`promise_fut`)
 
@@ -158,35 +158,34 @@ Default executor is per runtime; first `set_default_executor` wins.
 
 ### 1.3: poll/wait for readiness (`promise_with_job`)
 
-Use when JS needs a Promise now, but completion is observed by polling a slot or
-state machine on JS ticks.
+Use when JS needs a Promise now, but completion is observed by polling a state
+machine on JS ticks.
 
 ```rust
-let slot = ctx.new_result_slot::<Result<(), String>>()?;
-let producer = slot.clone();
+// One-shot message: the sender wakes on send and on drop.
+let (tx, rx) = cx.wake_channel::<Result<(), String>>();
 std::thread::spawn(move || {
-    let _ = producer.commit(Ok(())); // commit wakes the loop
+    let _ = tx.send(do_work()); // send wakes the loop; drop also wakes
 });
 
-ctx.promise_with_job(ZqPromiseKeepAlive::Always, &[], move |cx| match slot.try_take() {
-    ZqSlotTake::Value(Ok(())) => ZqJobStep::resolve(ZqValue::undefined()),
-    ZqSlotTake::Value(Err(msg)) => ZqJobStep::reject(
+ctx.promise_with_job(ZqPromiseKeepAlive::Always, &[], move |cx| match rx.try_recv() {
+    Ok(Ok(())) => ZqJobStep::resolve(ZqValue::undefined()),
+    Ok(Err(msg)) => ZqJobStep::reject(
         ZqValue::new_string(cx, &msg).unwrap_or_else(|_| ZqValue::undefined()),
     ),
-    ZqSlotTake::Empty => ZqJobStep::Pending,
-    ZqSlotTake::Abandoned => ZqJobStep::reject(
+    Err(std::sync::mpsc::TryRecvError::Empty) => ZqJobStep::Pending,
+    Err(std::sync::mpsc::TryRecvError::Disconnected) => ZqJobStep::reject(
         ZqValue::new_string(cx, "worker abandoned").unwrap_or_else(|_| ZqValue::undefined()),
     ),
 })
 ```
 
 `promise_with_job` owns the Promise and polling job. Return `ZqJobStep::Pending`
-while waiting. Treat `Abandoned` as terminal, not `Pending`.
+while waiting. Treat `Disconnected` as terminal, not `Pending`.
 
-This is the remaining use of `new_result_slot` (deprecated for one-shot
-Promises): the job drives the slot itself, so the call site keeps one handle to
-poll and gives the producer another. The deprecation warning at such a call
-site is expected.
+A result slot is not an option here: it only exists as the producer half of
+`promise_with_result_slot`, whose consumer is the engine job. Use a wake-aware
+channel (or `ZqWaker` + your own state) for job-driven completion.
 
 ### 1.4: already-known one-shot result
 

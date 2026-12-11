@@ -250,19 +250,15 @@ pub struct ZqPropertyDescriptorS {
 #[repr(C)]
 pub struct ZqWakeHandleS([u8; 0]);
 
-/// Opaque, refcounted one-shot result slot (see the `result_slot_*` entries).
+/// Opaque, refcounted one-shot result slot. Created by
+/// [`ZqApi::create_promise_with_result_slot`], which returns the producer handle;
+/// commits and drops are the `result_slot_*` entries.
 #[repr(C)]
 pub struct ZqResultSlotS([u8; 0]);
 
 // `create_promise_*` keep-alive policy.
 pub const ZQ_PROMISE_KEEPALIVE_ALWAYS: i32 = 0;
 pub const ZQ_PROMISE_KEEPALIVE_WHILE_OBSERVED: i32 = 1;
-
-// `result_slot_take` outcomes.
-pub const ZQ_SLOT_EMPTY: i32 = 0;
-pub const ZQ_SLOT_VALUE: i32 = 1;
-/// No committer handle is left, so no value can ever arrive.
-pub const ZQ_SLOT_ABANDONED: i32 = -1;
 
 // `create_promise_with_job` poll outcomes.
 pub const ZQ_JOB_RESOLVE: i32 = 0;
@@ -282,7 +278,7 @@ pub struct ZqGcTraceCtxS([u8; 0]);
 /// Signature changes here affect `ZQ_ABI_VERSION`.
 pub type ZqBodyFn = unsafe extern "C" fn(env: ZqRawCtx, cc: *mut ZqCallInfoS) -> ZqRawValue;
 
-/// Convert callback of `create_promise_with_result`: claims ownership of the
+/// Convert callback of `create_promise_with_result_slot`: claims ownership of the
 /// committed `payload` and returns a JS value, or the exception sentinel after
 /// throwing.
 ///
@@ -710,83 +706,80 @@ pub struct ZqApi {
     /// for per-runtime state. Identity only.
     pub get_runtime: unsafe extern "C" fn(env: ZqRawCtx) -> *mut ZqRuntime,
 
-    // ── GC ──
-    /// Mark `val` as reachable during a trace. 0 on success, <0 on error.
-    pub gc_mark: unsafe extern "C" fn(gcx: *mut ZqGcTraceCtxS, val: ZqRawValue) -> i32,
+    // ── value query / conversion ──
+    /// `ZQ_VALUE_TYPE_*`; Function is split from Object and the exception
+    /// sentinel is exposed.
+    pub get_type_of: unsafe extern "C" fn(val: ZqRawValue) -> i32,
 
-    /// Register a thread-local trace callback. 0 on success, <0 on error.
-    pub gc_set_trace_func:
-        unsafe extern "C" fn(env: ZqRawCtx, cb: Option<ZqGcTraceFn>, opaque: *mut c_void) -> i32,
+    /// `Array.isArray` semantics (honours Proxy); 1/0, -1=error.
+    pub is_array: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue) -> i32,
 
-    // ── job queue ──
-    /// Queue a job for this context's event loop. The host owns `opaque` and
-    /// calls `drop_fn` exactly once when the job leaves the queue, however it
-    /// leaves; `run_fn` is never called afterwards.
-    ///
-    /// `roots` are copied into the job and marked until it ends, so job handles
-    /// need no trace of their own. The array is borrowed only for this call.
-    /// 0 on success, <0 on error.
-    pub add_job: unsafe extern "C" fn(
+    /// 1=callable, 0=not; never throws.
+    pub is_callable: unsafe extern "C" fn(val: ZqRawValue) -> i32,
+
+    /// Whether `val` has `[[Construct]]`; 1/0, never throws.
+    pub is_constructor: unsafe extern "C" fn(val: ZqRawValue) -> i32,
+
+    /// `a === b`; 1/0, never throws.
+    pub is_strictly_equal: unsafe extern "C" fn(a: ZqRawValue, b: ZqRawValue) -> i32,
+
+    /// `val instanceof target` (honours `Symbol.hasInstance`); 1/0, -1=error.
+    pub instanceof: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue, target: ZqRawValue) -> i32,
+
+    /// 1=true, 0=false, -1=error.
+    pub to_boolean: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue) -> i32,
+
+    /// Wrapping ToInt32 into `*ret`; 0, or -1 on error.
+    pub to_int32: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue, ret: *mut i32) -> i32,
+
+    /// Numbers saturate; BigInts convert exactly or throw `RangeError`.
+    /// 0, or -1 on error.
+    pub to_int64: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue, ret: *mut i64) -> i32,
+
+    /// Throws for Symbol and BigInt. 0, or -1 on error.
+    pub to_number: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue, ret: *mut f64) -> i32,
+
+    /// Exception sentinel on error.
+    pub to_string: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue) -> ZqRawValue,
+
+    // ── value constructors ──
+    pub new_number: unsafe extern "C" fn(n: f64) -> ZqRawValue,
+
+    /// String from UTF-8 bytes; exception sentinel on failure.
+    pub new_string: unsafe extern "C" fn(env: ZqRawCtx, ptr: *const u8, len: usize) -> ZqRawValue,
+
+    /// Symbol with a UTF-8 description; exception sentinel on failure.
+    pub new_symbol: unsafe extern "C" fn(env: ZqRawCtx, ptr: *const u8, len: usize) -> ZqRawValue,
+
+    pub new_bigint_i64: unsafe extern "C" fn(env: ZqRawCtx, v: i64) -> ZqRawValue,
+
+    pub new_bigint_u64: unsafe extern "C" fn(env: ZqRawCtx, v: u64) -> ZqRawValue,
+
+    /// Plain object on `Object.prototype`; exception sentinel on error.
+    pub new_object: unsafe extern "C" fn(env: ZqRawCtx) -> ZqRawValue,
+
+    /// Plain object with `proto` (`null`/`undefined` = null prototype).
+    pub new_object_with_proto: unsafe extern "C" fn(env: ZqRawCtx, proto: ZqRawValue) -> ZqRawValue,
+
+    /// Array from `elements`; exception sentinel on error.
+    pub new_array:
+        unsafe extern "C" fn(env: ZqRawCtx, len: usize, elements: *const ZqRawValue) -> ZqRawValue,
+
+    /// Native function bound to `run_fn`, with `name` and dispatch `magic`.
+    pub new_builtin_function: unsafe extern "C" fn(
         env: ZqRawCtx,
-        run_fn: ZqJobRunFn,
-        drop_fn: ZqDropFn,
-        opaque: *mut c_void,
-        roots: *const ZqRawValue,
-        roots_len: usize,
-    ) -> i32,
-
-    // ── event-loop wake (cross-thread) ──
-    //
-    // One token per `new_waker`, owned by the caller; `wake` is idempotent and
-    // callable from any thread, on a parked, running or gone loop; `drop_waker`
-    // exactly once — the token is not refcounted at the ABI level. The safe
-    // layer shares it as `Arc<ZqWakeHandle>`, so never hand one pointer to two
-    // owners.
-    /// Mint a waker bound to this context's loop.
-    pub new_waker: unsafe extern "C" fn(env: ZqRawCtx) -> *mut ZqWakeHandleS,
-
-    /// Wake the parked loop; any thread, any number of times.
-    pub wake: unsafe extern "C" fn(h: *mut ZqWakeHandleS),
-
-    /// Release a waker: exactly once per `new_waker`.
-    pub drop_waker: unsafe extern "C" fn(h: *mut ZqWakeHandleS),
-
-    // ── native class ──
-    /// Register a class; returns its id (>= 0) or <0.
-    pub register_class: unsafe extern "C" fn(env: ZqRawCtx, class_def: *const ZqClassDef) -> i32,
-
-    /// Allocate an instance of `class_def` with `payload` and the class's
-    /// prototype. No JS constructor runs. Exception sentinel on error.
-    pub new_instance: unsafe extern "C" fn(
-        env: ZqRawCtx,
-        class_def: *const ZqClassDef,
-        payload: *mut c_void,
+        run_fn: ZqBodyFn,
+        name: ZqRawValue,
+        magic: i32,
     ) -> ZqRawValue,
 
-    /// Payload pointer of a host-class instance, or null.
-    pub get_object_payload: unsafe extern "C" fn(obj: ZqRawValue) -> *mut c_void,
-
-    /// Detach the payload pointer (instance keeps null): the caller owns it and
-    /// the engine no longer frees or traces it.
-    pub take_object_payload: unsafe extern "C" fn(obj: ZqRawValue) -> *mut c_void,
-
-    /// `val instanceof` a registered native class. 1/0, or -1 on error.
-    pub instanceof_class:
-        unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue, class_def: *const ZqClassDef) -> i32,
-
-    /// Prototype of a registered class; exception sentinel when not registered.
-    pub class_prototype: unsafe extern "C" fn(env: ZqRawCtx, class_id: i32) -> ZqRawValue,
-
-    /// Install members on a registered class's prototype. Names must be new
-    /// (collision is a `TypeError`), and the install is not atomic — prefer the
-    /// declarative `#[zq_class(prototype_members = ..)]` when the names are
-    /// known at compile time.
-    pub class_install_prototype_members: unsafe extern "C" fn(
+    /// Create (do not throw) a `ZQ_ERR_TYPE_*` error with `message`.
+    pub new_error: unsafe extern "C" fn(
         env: ZqRawCtx,
-        class_id: i32,
-        members: *const ZqMemberDef,
-        len: usize,
-    ) -> i32,
+        err_type: i32,
+        message: *const u8,
+        message_len: usize,
+    ) -> ZqRawValue,
 
     // ── exception ──
     /// Raise any value as the pending exception; the body then returns the
@@ -798,34 +791,6 @@ pub struct ZqApi {
 
     /// Peek at the pending exception (`undefined` when none).
     pub exception: unsafe extern "C" fn(env: ZqRawCtx) -> ZqRawValue,
-
-    // ── function call ──
-    /// `target(cc.this, ...cc.argv)`; exception sentinel on error.
-    pub call: unsafe extern "C" fn(env: ZqRawCtx, cc: *mut ZqCallInfoS) -> ZqRawValue,
-
-    /// `new info.target(...cc.argv)`; exception sentinel on error.
-    pub construct: unsafe extern "C" fn(env: ZqRawCtx, cc: *mut ZqCallInfoS) -> ZqRawValue,
-
-    // ── call conveniences ──
-    /// `target[method](...argv)` with `target` as `this`; a missing or
-    /// non-callable method is the exception sentinel.
-    pub invoke: unsafe extern "C" fn(
-        env: ZqRawCtx,
-        target: ZqRawValue,
-        method: ZqRawValue,
-        argc: usize,
-        argv: *mut ZqRawValue,
-    ) -> ZqRawValue,
-
-    /// `invoke` with a UTF-8 method name, interned on the host.
-    pub invoke_str: unsafe extern "C" fn(
-        env: ZqRawCtx,
-        target: ZqRawValue,
-        method: *const u8,
-        method_len: usize,
-        argc: usize,
-        argv: *mut ZqRawValue,
-    ) -> ZqRawValue,
 
     // ── global object ──
     /// `globalThis[name]` with a UTF-8 name, interned on the host.
@@ -957,92 +922,43 @@ pub struct ZqApi {
         out: *mut ZqPropertyDescriptorS,
     ) -> i32,
 
-    // ── own property names ──
     /// Own keys as a fresh Array (integer, then string, then symbols when
     /// `include_symbols != 0`); exception sentinel on error.
     pub get_own_property_names:
         unsafe extern "C" fn(env: ZqRawCtx, target: ZqRawValue, include_symbols: i32) -> ZqRawValue,
 
-    // ── value query / conversion ──
-    /// `ZQ_VALUE_TYPE_*`; Function is split from Object and the exception
-    /// sentinel is exposed.
-    pub get_type_of: unsafe extern "C" fn(val: ZqRawValue) -> i32,
-
-    /// `Array.isArray` semantics (honours Proxy); 1/0, -1=error.
-    pub is_array: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue) -> i32,
-
-    /// 1=callable, 0=not; never throws.
-    pub is_callable: unsafe extern "C" fn(val: ZqRawValue) -> i32,
-
-    /// Whether `val` has `[[Construct]]`; 1/0, never throws.
-    pub is_constructor: unsafe extern "C" fn(val: ZqRawValue) -> i32,
-
-    /// `a === b`; 1/0, never throws.
-    pub is_strictly_equal: unsafe extern "C" fn(a: ZqRawValue, b: ZqRawValue) -> i32,
-
-    /// `val instanceof target` (honours `Symbol.hasInstance`); 1/0, -1=error.
-    pub instanceof: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue, target: ZqRawValue) -> i32,
-
-    /// 1=true, 0=false, -1=error.
-    pub to_boolean: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue) -> i32,
-
-    /// Wrapping ToInt32 into `*ret`; 0, or -1 on error.
-    pub to_int32: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue, ret: *mut i32) -> i32,
-
-    /// Numbers saturate; BigInts convert exactly or throw `RangeError`.
-    /// 0, or -1 on error.
-    pub to_int64: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue, ret: *mut i64) -> i32,
-
-    /// Throws for Symbol and BigInt. 0, or -1 on error.
-    pub to_number: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue, ret: *mut f64) -> i32,
-
-    /// Exception sentinel on error.
-    pub to_string: unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue) -> ZqRawValue,
-
-    // ── value constructors ──
-    pub new_number: unsafe extern "C" fn(n: f64) -> ZqRawValue,
-
-    /// String from UTF-8 bytes; exception sentinel on failure.
-    pub new_string: unsafe extern "C" fn(env: ZqRawCtx, ptr: *const u8, len: usize) -> ZqRawValue,
-
-    /// Symbol with a UTF-8 description; exception sentinel on failure.
-    pub new_symbol: unsafe extern "C" fn(env: ZqRawCtx, ptr: *const u8, len: usize) -> ZqRawValue,
-
-    /// Plain object on `Object.prototype`; exception sentinel on error.
-    pub new_object: unsafe extern "C" fn(env: ZqRawCtx) -> ZqRawValue,
-
-    /// Plain object with `proto` (`null`/`undefined` = null prototype).
-    pub new_object_with_proto: unsafe extern "C" fn(env: ZqRawCtx, proto: ZqRawValue) -> ZqRawValue,
-
-    /// Array from `elements`; exception sentinel on error.
-    pub new_array:
-        unsafe extern "C" fn(env: ZqRawCtx, len: usize, elements: *const ZqRawValue) -> ZqRawValue,
-
-    /// Native function bound to `run_fn`, with `name` and dispatch `magic`.
-    pub new_builtin_function: unsafe extern "C" fn(
-        env: ZqRawCtx,
-        run_fn: ZqBodyFn,
-        name: ZqRawValue,
-        magic: i32,
-    ) -> ZqRawValue,
-
-    // ── built-in object factories ──
-    /// Create (do not throw) a `ZQ_ERR_TYPE_*` error with `message`.
-    pub new_error: unsafe extern "C" fn(
-        env: ZqRawCtx,
-        err_type: i32,
-        message: *const u8,
-        message_len: usize,
-    ) -> ZqRawValue,
-
-    // ── BigInt ──
-    pub new_bigint_i64: unsafe extern "C" fn(env: ZqRawCtx, v: i64) -> ZqRawValue,
-
-    pub new_bigint_u64: unsafe extern "C" fn(env: ZqRawCtx, v: u64) -> ZqRawValue,
-
     /// `ToLength(obj.length)`; -1 on error.
     pub get_length: unsafe extern "C" fn(env: ZqRawCtx, target: ZqRawValue) -> i64,
 
+    // ── function call ──
+    /// `target(cc.this, ...cc.argv)`; exception sentinel on error.
+    pub call: unsafe extern "C" fn(env: ZqRawCtx, cc: *mut ZqCallInfoS) -> ZqRawValue,
+
+    /// `new info.target(...cc.argv)`; exception sentinel on error.
+    pub construct: unsafe extern "C" fn(env: ZqRawCtx, cc: *mut ZqCallInfoS) -> ZqRawValue,
+
+    // ── call conveniences ──
+    /// `target[method](...argv)` with `target` as `this`; a missing or
+    /// non-callable method is the exception sentinel.
+    pub invoke: unsafe extern "C" fn(
+        env: ZqRawCtx,
+        target: ZqRawValue,
+        method: ZqRawValue,
+        argc: usize,
+        argv: *mut ZqRawValue,
+    ) -> ZqRawValue,
+
+    /// `invoke` with a UTF-8 method name, interned on the host.
+    pub invoke_str: unsafe extern "C" fn(
+        env: ZqRawCtx,
+        target: ZqRawValue,
+        method: *const u8,
+        method_len: usize,
+        argc: usize,
+        argv: *mut ZqRawValue,
+    ) -> ZqRawValue,
+
+    // ── string / binary buffer data ──
     /// UTF-8 bytes of `s` from `offset`: `buf == null` measures (returns the
     /// byte count), otherwise copies `min(buf_len, remaining)` and returns the
     /// count copied; -1 when `s` is not a string.
@@ -1053,21 +969,6 @@ pub struct ZqApi {
         buf_len: usize,
         offset: usize,
     ) -> i32,
-
-    // ── async iterator ──
-    /// Async iterator over `opaque`. `return_fn` optionally settles `return()`
-    /// (see [`ZqAsyncIterReturnFn`]).
-    ///
-    /// The host calls `drop_fn` exactly once, possibly during GC, after the last
-    /// fetch settles: release native resources only, never call back into JS.
-    pub new_async_iterator: unsafe extern "C" fn(
-        env: ZqRawCtx,
-        fetch_fn: ZqAsyncIterFetchFn,
-        trace_fn: Option<ZqGcTraceFn>,
-        drop_fn: ZqDropFn,
-        return_fn: Option<ZqAsyncIterReturnFn>,
-        opaque: *mut c_void,
-    ) -> ZqRawValue,
 
     // ── binary buffers ──
     /// Copy `len` bytes into a new container of `kind` (`ZQ_BUF_*`). Typed
@@ -1089,12 +990,99 @@ pub struct ZqApi {
         offset: usize,
     ) -> i64,
 
-    // ── result slot ──
-    /// One-shot slot bound to this loop. Refcounted handles; dropping the last
-    /// committer without a commit wakes the loop so the consumer observes it.
-    pub result_slot_new: unsafe extern "C" fn(env: ZqRawCtx) -> *mut ZqResultSlotS,
+    // ── native class ──
+    /// Register a class; returns its id (>= 0) or <0.
+    pub register_class: unsafe extern "C" fn(env: ZqRawCtx, class_def: *const ZqClassDef) -> i32,
 
-    /// New handle (incremented refcount).
+    /// Prototype of a registered class; exception sentinel when not registered.
+    pub class_prototype: unsafe extern "C" fn(env: ZqRawCtx, class_id: i32) -> ZqRawValue,
+
+    /// Install members on a registered class's prototype. Names must be new
+    /// (collision is a `TypeError`), and the install is not atomic — prefer the
+    /// declarative `#[zq_class(prototype_members = ..)]` when the names are
+    /// known at compile time.
+    pub class_install_prototype_members: unsafe extern "C" fn(
+        env: ZqRawCtx,
+        class_id: i32,
+        members: *const ZqMemberDef,
+        len: usize,
+    ) -> i32,
+
+    /// Allocate an instance of `class_def` with `payload` and the class's
+    /// prototype. No JS constructor runs. Exception sentinel on error.
+    pub new_instance: unsafe extern "C" fn(
+        env: ZqRawCtx,
+        class_def: *const ZqClassDef,
+        payload: *mut c_void,
+    ) -> ZqRawValue,
+
+    /// `val instanceof` a registered native class. 1/0, or -1 on error.
+    pub instanceof_class:
+        unsafe extern "C" fn(env: ZqRawCtx, val: ZqRawValue, class_def: *const ZqClassDef) -> i32,
+
+    /// Payload pointer of a host-class instance, or null.
+    pub get_object_payload: unsafe extern "C" fn(obj: ZqRawValue) -> *mut c_void,
+
+    /// Detach the payload pointer (instance keeps null): the caller owns it and
+    /// the engine no longer frees or traces it.
+    pub take_object_payload: unsafe extern "C" fn(obj: ZqRawValue) -> *mut c_void,
+
+    // ── GC ──
+    /// Mark `val` as reachable during a trace. 0 on success, <0 on error.
+    pub gc_mark: unsafe extern "C" fn(gcx: *mut ZqGcTraceCtxS, val: ZqRawValue) -> i32,
+
+    /// Register a thread-local trace callback. 0 on success, <0 on error.
+    pub gc_set_trace_func:
+        unsafe extern "C" fn(env: ZqRawCtx, cb: Option<ZqGcTraceFn>, opaque: *mut c_void) -> i32,
+
+    // ── event loop: job queue ──
+    /// Queue a job for this context's event loop. The host owns `opaque` and
+    /// calls `drop_fn` exactly once when the job leaves the queue, however it
+    /// leaves; `run_fn` is never called afterwards.
+    ///
+    /// `roots` are copied into the job and marked until it ends, so job handles
+    /// need no trace of their own. The array is borrowed only for this call.
+    /// 0 on success, <0 on error.
+    pub add_job: unsafe extern "C" fn(
+        env: ZqRawCtx,
+        run_fn: ZqJobRunFn,
+        drop_fn: ZqDropFn,
+        opaque: *mut c_void,
+        roots: *const ZqRawValue,
+        roots_len: usize,
+    ) -> i32,
+
+    /// Advises the host of the earliest time this context needs to run again.
+    /// `ms` is a delay from now in milliseconds; the host parks the loop until
+    /// that deadline (or an earlier external wake) instead of sleeping forever.
+    /// Calling it multiple times in one tick keeps the earliest deadline. A job
+    /// that returns `ZqPoll::Again` without any wake source and without a hint
+    /// may park indefinitely.
+    pub set_poll_hint: unsafe extern "C" fn(env: ZqRawCtx, ms: u64),
+
+    // ── event loop: wake (cross-thread) ──
+    //
+    // One token per `new_waker`, owned by the caller; `wake` is idempotent and
+    // callable from any thread, on a parked, running or gone loop; `drop_waker`
+    // exactly once — the token is not refcounted at the ABI level. The safe
+    // layer shares it as `Arc<ZqWakeHandle>`, so never hand one pointer to two
+    // owners.
+    /// Mint a waker bound to this context's loop.
+    pub new_waker: unsafe extern "C" fn(env: ZqRawCtx) -> *mut ZqWakeHandleS,
+
+    /// Wake the parked loop; any thread, any number of times.
+    pub wake: unsafe extern "C" fn(h: *mut ZqWakeHandleS),
+
+    /// Release a waker: exactly once per `new_waker`.
+    pub drop_waker: unsafe extern "C" fn(h: *mut ZqWakeHandleS),
+
+    // ── event loop: result slot ──
+    //
+    // A slot exists only as the producer half of
+    // [`create_promise_with_result_slot`](Self::create_promise_with_result_slot), which
+    // creates it, binds it to the loop and returns one handle. The engine's job
+    // owns the consumer half; there is no standalone slot constructor.
+    /// New producer handle (incremented refcount).
     pub result_slot_clone: unsafe extern "C" fn(slot: *mut ZqResultSlotS) -> *mut ZqResultSlotS,
 
     /// Commit from any thread and wake the loop. `drop_payload` runs if the
@@ -1106,15 +1094,11 @@ pub struct ZqApi {
         drop_payload: Option<ZqDropFn>,
     ) -> i32,
 
-    /// Release one handle; the last committer without a commit wakes the loop.
+    /// Release one handle; the last handle without a commit wakes the loop so
+    /// the job observes abandonment.
     pub result_slot_drop: unsafe extern "C" fn(slot: *mut ZqResultSlotS),
 
-    /// Take the payload for a consumer that polls the slot itself. On
-    /// `ZQ_SLOT_VALUE` ownership moves to the caller (the drop hook is skipped);
-    /// `ZQ_SLOT_ABANDONED` means nothing can arrive.
-    pub result_slot_take:
-        unsafe extern "C" fn(slot: *mut ZqResultSlotS, out: *mut *mut c_void) -> i32,
-
+    // ── event loop: promises ──
     /// Promise settled by an engine-owned job: `poll` runs on the JS thread
     /// each tick and returns a `ZQ_JOB_*` code (a negative code rejects with the
     /// pending exception). `drop_poll_data` runs once when the job ends.
@@ -1129,29 +1113,46 @@ pub struct ZqApi {
         roots_len: usize,
     ) -> ZqRawValue,
 
-    /// Promise settled once by a value committed to `slot`. `convert` turns the
-    /// payload into a JS value on the JS thread; `drop_convert_data` runs once
-    /// when the job ends.
+    /// Promise settled once by a value committed to the result slot this call
+    /// creates. `convert` turns the payload into a JS value on the JS thread;
+    /// `drop_convert_data` runs once when the job ends.
+    ///
+    /// The host binds a fresh slot to this context's loop and returns its
+    /// producer handle in `*out_slot`; the engine's job holds the consumer
+    /// half. The caller owns that one handle: clone it for more producers,
+    /// commit once, and drop every handle. Dropping the last handle without a
+    /// commit lets the job observe abandonment and reject instead of parking
+    /// the loop.
+    ///
+    /// `out_slot` must be non-null. The host sets `*out_slot = null` on entry
+    /// and leaves it null on failure (exception sentinel), having released
+    /// everything, including `convert_data`.
     ///
     /// `roots` are borrowed for this call only: the host copies them and marks
     /// them for the life of the job. Exception sentinel on error.
-    pub create_promise_with_result: unsafe extern "C" fn(
+    pub create_promise_with_result_slot: unsafe extern "C" fn(
         env: ZqRawCtx,
         keep_alive: i32,
-        slot: *mut ZqResultSlotS,
         convert: ZqPromiseConvertFn,
         drop_convert_data: ZqDropFn,
         convert_data: *mut c_void,
         roots: *const ZqRawValue,
         roots_len: usize,
+        out_slot: *mut *mut ZqResultSlotS,
     ) -> ZqRawValue,
 
-    // ── event-loop poll hint ──
-    /// Advises the host of the earliest time this context needs to run again.
-    /// `ms` is a delay from now in milliseconds; the host parks the loop until
-    /// that deadline (or an earlier external wake) instead of sleeping forever.
-    /// Calling it multiple times in one tick keeps the earliest deadline. A job
-    /// that returns `ZqPoll::Again` without any wake source and without a hint
-    /// may park indefinitely.
-    pub set_poll_hint: unsafe extern "C" fn(env: ZqRawCtx, ms: u64),
+    // ── event loop: async iterator ──
+    /// Async iterator over `opaque`. `return_fn` optionally settles `return()`
+    /// (see [`ZqAsyncIterReturnFn`]).
+    ///
+    /// The host calls `drop_fn` exactly once, possibly during GC, after the last
+    /// fetch settles: release native resources only, never call back into JS.
+    pub new_async_iterator: unsafe extern "C" fn(
+        env: ZqRawCtx,
+        fetch_fn: ZqAsyncIterFetchFn,
+        trace_fn: Option<ZqGcTraceFn>,
+        drop_fn: ZqDropFn,
+        return_fn: Option<ZqAsyncIterReturnFn>,
+        opaque: *mut c_void,
+    ) -> ZqRawValue,
 }

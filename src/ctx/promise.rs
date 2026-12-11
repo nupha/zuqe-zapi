@@ -13,8 +13,7 @@ use crate::{
     ZqError, ZqValue,
     ffi::{
         ZQ_JOB_PENDING, ZQ_JOB_REJECT, ZQ_JOB_RESOLVE, ZQ_PROMISE_KEEPALIVE_ALWAYS,
-        ZQ_PROMISE_KEEPALIVE_WHILE_OBSERVED, ZQ_SLOT_ABANDONED, ZQ_SLOT_VALUE, ZqApi, ZqRawCtx,
-        ZqRawValue, ZqResultSlotS,
+        ZQ_PROMISE_KEEPALIVE_WHILE_OBSERVED, ZqApi, ZqRawCtx, ZqRawValue, ZqResultSlotS,
     },
 };
 
@@ -125,8 +124,10 @@ impl<'cx> ZqCtx<'cx> {
     /// running `convert` on the JS thread. `Err` from `convert` rejects, and
     /// `roots` stay marked until the job ends.
     ///
-    /// Dropping the returned slot without a commit lets the engine see every
-    /// producer vanish and reject the Promise instead of parking the loop.
+    /// The slot is the producer half of this Promise: it is created together
+    /// with the Promise and cannot outlive the pairing. Dropping it without a
+    /// commit lets the engine see every producer vanish and reject the Promise
+    /// instead of parking the loop.
     pub fn promise_with_result_slot<T, C>(
         &self,
         keep_alive: ZqPromiseKeepAlive,
@@ -137,71 +138,41 @@ impl<'cx> ZqCtx<'cx> {
         T: Send + 'static,
         C: for<'a> FnOnce(ZqCtx<'a>, T) -> Result<ZqValue<'a>, ZqError> + 'static,
     {
-        let slot = self.new_result_slot::<T>()?;
-        let promise = self.promise_from_result_slot(slot.clone(), keep_alive, roots, convert)?;
-        Ok((promise, slot))
-    }
-
-    /// One-shot slot bound to this event loop; commit it from any thread.
-    ///
-    /// Prefer [`Self::promise_with_result_slot`] when the slot settles a
-    /// Promise; this stays for slots a job drives itself
-    /// ([`Self::promise_with_job`]) or an async iterator takes from.
-    #[deprecated(
-        note = "use ZqCtx::promise_with_result_slot for one-shot Promises; keep slots you drive yourself"
-    )]
-    pub fn new_result_slot<T: Send + 'static>(&self) -> Result<ZqResultSlot<T>, ZqError> {
-        let api = ZqApi::singleton();
-        let raw = unsafe { (api.result_slot_new)(self.raw) };
-        if raw.is_null() {
-            Err(ZqError)
-        } else {
-            Ok(ZqResultSlot {
-                raw,
-                _marker: std::marker::PhantomData,
-            })
-        }
-    }
-
-    /// Promise settled by `slot`, which the engine polls; `roots` are JS values
-    /// `convert` needs later and are marked until the job ends.
-    ///
-    /// Prefer [`Self::promise_with_result_slot`], which creates the slot and the
-    /// Promise together.
-    #[deprecated(
-        note = "use ZqCtx::promise_with_result_slot, which creates the slot and the Promise together"
-    )]
-    pub fn promise_from_result_slot<T, C>(
-        &self,
-        slot: ZqResultSlot<T>,
-        keep_alive: ZqPromiseKeepAlive,
-        roots: &[ZqValue<'cx>],
-        convert: C,
-    ) -> Result<ZqValue<'cx>, ZqError>
-    where
-        T: Send + 'static,
-        C: for<'a> FnOnce(ZqCtx<'a>, T) -> Result<ZqValue<'a>, ZqError> + 'static,
-    {
         let api = ZqApi::singleton();
         let data = Box::into_raw(Box::new(Some(convert)));
+        let mut raw_slot: *mut ZqResultSlotS = std::ptr::null_mut();
         let raw = unsafe {
-            (api.create_promise_with_result)(
+            (api.create_promise_with_result_slot)(
                 self.raw,
                 keep_alive.as_raw(),
-                slot.raw,
                 slot_convert_trampoline::<T, C>,
                 slot_convert_drop::<C>,
                 data.cast::<c_void>(),
                 roots.as_ptr().cast::<ZqRawValue>(),
                 roots.len(),
+                &mut raw_slot,
             )
         };
-        // The engine cloned the slot into its job, so this handle is spent.
-        // Dropping it is what lets the engine see the last committer vanish
-        // instead of parking forever.
-        unsafe { (api.result_slot_drop)(slot.raw) };
-        std::mem::forget(slot);
-        ZqValue::from_raw_checked(raw)
+        let promise = match ZqValue::from_raw_checked(raw) {
+            Ok(promise) => promise,
+            Err(e) => {
+                debug_assert!(
+                    raw_slot.is_null(),
+                    "host leaked a result slot on a failed create_promise_with_result_slot"
+                );
+                return Err(e);
+            }
+        };
+        if raw_slot.is_null() {
+            return Err(self.throw_internal("host did not return a result slot"));
+        }
+        Ok((
+            promise,
+            ZqResultSlot {
+                raw: raw_slot,
+                _marker: std::marker::PhantomData,
+            },
+        ))
     }
 
     /// Promise settled by `poll`, called once per event-loop tick on the JS
@@ -288,15 +259,6 @@ unsafe extern "C" fn job_poll_drop(poll_data: *mut c_void) {
     }
 }
 
-/// Outcome of [`ZqResultSlot::try_take`].
-pub enum ZqSlotTake<T> {
-    Value(T),
-    /// Nothing yet, but a producer is still alive.
-    Empty,
-    /// Every producer is gone without a commit: nothing will arrive.
-    Abandoned,
-}
-
 /// One-shot, thread-safe result slot. The engine's Promise job owns the consumer
 /// side; dropping the last handle without a commit wakes the loop so the job can
 /// observe abandonment instead of parking forever.
@@ -344,21 +306,6 @@ impl<T: Send + 'static> ZqResultSlot<T> {
         } else {
             // Slot refused it and did not take ownership, so the box is still ours.
             Err(*unsafe { Box::from_raw(payload) })
-        }
-    }
-
-    /// Takes a committed value for a consumer that drives the slot itself (e.g.
-    /// an async iterator) instead of handing it to a Promise job.
-    pub fn try_take(&self) -> ZqSlotTake<T> {
-        let api = ZqApi::singleton();
-        let mut out: *mut c_void = std::ptr::null_mut();
-        match unsafe { (api.result_slot_take)(self.raw, &mut out) } {
-            ZQ_SLOT_VALUE => {
-                debug_assert!(!out.is_null(), "slot take reported a value with no payload");
-                ZqSlotTake::Value(*unsafe { Box::from_raw(out as *mut T) })
-            }
-            ZQ_SLOT_ABANDONED => ZqSlotTake::Abandoned,
-            _ => ZqSlotTake::Empty,
         }
     }
 }
